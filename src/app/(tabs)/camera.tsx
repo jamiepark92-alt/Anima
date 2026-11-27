@@ -386,6 +386,16 @@ export default function CameraScreen() {
             style={[styles.round, styles.styleToggle, styleMode && styles.roundOn]}>
             <Icon name="sparkles" color={styleMode ? '#000000' : ON_DARK} />
           </Pressable>
+          {Platform.OS === 'ios' && !recording && (
+            <Pressable
+              onPress={() => router.push('/ar')}
+              accessibilityRole="button"
+              accessibilityLabel="AR camera"
+              accessibilityHint="Opens the AR camera, where you can place effects in the world"
+              style={[styles.round, styles.arToggle]}>
+              <Icon name="ar" color={ON_DARK} />
+            </Pressable>
+          )}
           <View style={[styles.timer, recording && styles.timerRecording]}>
             <ThemedText type="timecode" style={styles.onDark} accessibilityLiveRegion="none">
               {formatTime(Math.max(0, Math.ceil(MAX_SECONDS - elapsed))).slice(3)}
@@ -648,6 +658,11 @@ const styles = StyleSheet.create({
   styleToggle: {
     position: 'absolute',
     left: 0,
+    top: 0,
+  },
+  arToggle: {
+    position: 'absolute',
+    left: 48 + Spacing.two,
     top: 0,
   },
   torch: {

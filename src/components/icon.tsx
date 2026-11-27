@@ -32,6 +32,7 @@ const ICONS = {
   up: ['chevron.up', 'expand_less'],
   down: ['chevron.down', 'expand_more'],
   note: ['text.bubble', 'chat_bubble_outline'],
+  ar: ['arkit', 'view_in_ar'],
 } as const;
 
 export type IconName = keyof typeof ICONS;
