@@ -4,7 +4,15 @@ import { LinearGradient } from 'expo-linear-gradient';
 import { router, useIsFocused } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import { useEffect, useMemo, useRef, useState, type ComponentRef } from 'react';
-import { Modal, Platform, Pressable, ScrollView, StyleSheet, View } from 'react-native';
+import {
+  Modal,
+  Platform,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  View,
+  useWindowDimensions,
+} from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { Icon } from '@/components/icon';
@@ -16,16 +24,22 @@ import { LIVE_STYLE_SUPPORTED, LiveStyle } from '@/camera/live-style';
 import { makeId, useStudio } from '@/state/studio';
 import { formatTime } from '@/video/timing';
 
-// Clips are capped at 30 seconds; the timer counts down to show what's left.
-const MAX_SECONDS = 30;
+// Clips are capped at 15 seconds; the timer counts down to show what's left.
+const MAX_SECONDS = 15;
 // expo-camera doesn't record video in the browser.
 const CAN_RECORD = Platform.OS !== 'web';
 
 // The viewfinder is always dark, whatever the app theme, like the system camera.
 const ON_DARK = '#FFFFFF';
-const ON_DARK_SOFT = 'rgba(255, 255, 255, 0.72)';
 const ACCENT = '#FFD60A';
-const CHIP = 'rgba(30, 30, 30, 0.55)';
+const CHIP = '#1C1C1E';
+const RAISED = '#2A2A2A';
+// The shutter's orb: dots while ready, a glowing ball while recording.
+const ORB_READY = require('@/assets/images/orb/orb-dots.png');
+const ORB_RECORDING = require('@/assets/images/orb/orb-glow.png');
+// A dot grid stands in for the view until the camera is on.
+const GRID = require('@/assets/images/orb/camera-grid.png');
+const GRID_RATIO = 376 / 626;
 
 // expo-camera's zoom prop is 0–1 on a log scale up to the device's own maximum, which
 // JS can't read. These assume a typical iPhone maximum, so 2× and 5× are approximate.
@@ -35,142 +49,24 @@ const ZOOMS = [1, 2, 5].map((factor) => ({
   value: Math.log(factor) / Math.log(ASSUMED_MAX_ZOOM),
 }));
 
-// Film looks are drawn as blend-mode layers over the live preview, so they don't need a
-// native image pipeline. They tint what you see; captured files are not graded yet.
-type Blend = 'multiply' | 'screen' | 'overlay' | 'soft-light' | 'saturation' | 'color' | 'lighten';
-type Layer = { color: string; blend: Blend; opacity: number };
-type Look = {
-  id: string;
-  name: string;
-  contrast: string;
-  palette: string;
-  vibe: string;
-  layers: Layer[];
-  vignette: number;
-};
-
-const LOOKS: Look[] = [
-  {
-    id: 'realistic',
-    name: 'Realistic',
-    contrast: 'Balanced, natural falloff',
-    palette: 'True-to-life skin tones, subtle warmth',
-    vibe: 'Immersive, grounded, serious',
-    layers: [{ color: '#FFB070', blend: 'soft-light', opacity: 0.14 }],
-    vignette: 0.25,
-  },
-  {
-    id: 'expressionistic',
-    name: 'Expressionistic',
-    contrast: 'Extreme contrast, crushed blacks',
-    palette: 'Monochromatic tints, bold neon or noir hues',
-    vibe: 'Tense, psychological, mysterious',
-    layers: [
-      { color: '#808080', blend: 'saturation', opacity: 1 },
-      { color: '#05081A', blend: 'overlay', opacity: 0.55 },
-      { color: '#2E6BFF', blend: 'color', opacity: 0.2 },
-    ],
-    vignette: 0.75,
-  },
-  {
-    id: 'stylized',
-    name: 'Stylized',
-    contrast: 'Sculpted, graphic separation',
-    palette: 'Hyper-saturated, strict colour harmonies',
-    vibe: 'Whimsical, iconic, larger-than-life',
-    layers: [
-      { color: '#FF0040', blend: 'saturation', opacity: 0.45 },
-      { color: '#00B3B3', blend: 'soft-light', opacity: 0.3 },
-      { color: '#FF6A00', blend: 'overlay', opacity: 0.16 },
-    ],
-    vignette: 0.3,
-  },
-  {
-    id: 'high-key',
-    name: 'High-Key',
-    contrast: 'Minimal shadows, bright highlights',
-    palette: 'Warm golds, pastels, clean vibrant tones',
-    vibe: 'Optimistic, romantic, nostalgic',
-    layers: [
-      { color: '#FFE2B0', blend: 'screen', opacity: 0.38 },
-      { color: '#FFC2D6', blend: 'soft-light', opacity: 0.25 },
-    ],
-    vignette: 0,
-  },
-  {
-    id: 'naturalistic',
-    name: 'Naturalistic',
-    contrast: 'Low contrast, soft or gritty textures',
-    palette: 'Muted, earthy, unmanipulated tones',
-    vibe: 'Raw, intimate, authentic',
-    layers: [
-      { color: '#808080', blend: 'saturation', opacity: 0.45 },
-      { color: '#C9B79A', blend: 'multiply', opacity: 0.25 },
-      { color: '#3A3328', blend: 'lighten', opacity: 0.4 },
-    ],
-    vignette: 0.2,
-  },
-];
-
-// Stand-in scene (sky, skin, earth) so each card previews its look before any photo exists.
-const SAMPLE_SCENE = ['#8FA9C4', '#D9B59A', '#5B4A3E'] as const;
-const LOOK_GAP = Spacing.two;
-
-function LookLayers({ look }: { look: Look }) {
-  return (
-    <>
-      {look.layers.map((layer, index) => (
-        <View
-          key={index}
-          pointerEvents="none"
-          style={[
-            StyleSheet.absoluteFill,
-            { backgroundColor: layer.color, opacity: layer.opacity, mixBlendMode: layer.blend },
-          ]}
-        />
-      ))}
-      {look.vignette > 0 && (
-        <>
-          <LinearGradient
-            pointerEvents="none"
-            colors={[
-              `rgba(0,0,0,${look.vignette})`,
-              'rgba(0,0,0,0)',
-              `rgba(0,0,0,${look.vignette})`,
-            ]}
-            locations={[0, 0.5, 1]}
-            style={StyleSheet.absoluteFill}
-          />
-          <LinearGradient
-            pointerEvents="none"
-            start={{ x: 0, y: 0 }}
-            end={{ x: 1, y: 0 }}
-            colors={[
-              `rgba(0,0,0,${look.vignette})`,
-              'rgba(0,0,0,0)',
-              `rgba(0,0,0,${look.vignette})`,
-            ]}
-            locations={[0, 0.5, 1]}
-            style={StyleSheet.absoluteFill}
-          />
-        </>
-      )}
-    </>
-  );
-}
-
 type Pin = { id: string; uri: string; x: number; y: number };
 
 // Native press events report locationX/Y; on web the press is a mouse click with offsetX/Y.
 function tapPoint(event: object) {
-  const e = event as { locationX?: number; locationY?: number; offsetX?: number; offsetY?: number };
+  const e = event as {
+    locationX?: number;
+    locationY?: number;
+    offsetX?: number;
+    offsetY?: number;
+  };
   return { x: e.locationX ?? e.offsetX ?? 0, y: e.locationY ?? e.offsetY ?? 0 };
 }
 const PIN_SIZE = 84;
 
 export default function CameraScreen() {
   const insets = useSafeAreaInsets();
-  const { shots, setShots, props, artworks, overrides } = useStudio();
+  const window = useWindowDimensions();
+  const { setShots, props, artworks, overrides } = useStudio();
   // The user's Character style, read from their artwork, for styling objects live.
   const style = useMemo(
     () => ({
@@ -181,7 +77,8 @@ export default function CameraScreen() {
   );
   const finderRef = useRef<ComponentRef<typeof View>>(null);
   // In style mode a tap picks an object to restyle instead of pinning a prop.
-  const [styleMode, setStyleMode] = useState(false);
+  // Object styling has no button in this design, so tapping always pins a prop.
+  const styleMode = false;
   const [stylePoint, setStylePoint] = useState<{ x: number; y: number } | null>(null);
   const camera = useRef<CameraView>(null);
   const isFocused = useIsFocused();
@@ -198,10 +95,6 @@ export default function CameraScreen() {
   // Props pinned to spots on the live view, placed by tapping the screen.
   const [pins, setPins] = useState<Pin[]>([]);
   const [pinAt, setPinAt] = useState<{ x: number; y: number } | null>(null);
-  const [look, setLook] = useState(LOOKS[0]);
-  const [looksWidth, setLooksWidth] = useState(0);
-  // Three cards fill the row; the other two scroll in.
-  const lookWidth = looksWidth > 0 ? (looksWidth - LOOK_GAP * 2) / 3 : 0;
 
   useEffect(() => {
     if (!recording) return;
@@ -216,7 +109,7 @@ export default function CameraScreen() {
   }, [isFocused, recording]);
 
   // Show the system camera prompt as soon as the screen opens. iOS only shows it once,
-  // so after a "Don't Allow" the Turn on camera button stays as the fallback.
+  // so after a "Don't Allow" a note points to Settings instead.
   const shouldAsk =
     isFocused && cameraPermission?.status === 'undetermined' && cameraPermission.canAskAgain;
   useEffect(() => {
@@ -224,26 +117,6 @@ export default function CameraScreen() {
   }, [shouldAsk, requestCamera]);
 
   const granted = cameraPermission?.granted;
-
-  async function turnOnCamera() {
-    const { granted: allowed } = await requestCamera();
-    setStatus(allowed ? '' : 'Allow camera access in Settings to shoot.');
-  }
-
-  function toggleStyleMode() {
-    const next = !styleMode;
-    setStyleMode(next);
-    setStylePoint(null);
-    if (!next) setStatus('');
-    else if (!LIVE_STYLE_SUPPORTED)
-      setStatus('Live object styling works in the web preview for now.');
-    else
-      setStatus(
-        artworks.length
-          ? 'Tap an object to style it.'
-          : 'Tap an object to style it. Add artwork under Character to use your own style.',
-      );
-  }
 
   function tapView(point: { x: number; y: number }) {
     if (!styleMode) {
@@ -275,7 +148,9 @@ export default function CameraScreen() {
     setElapsed(0);
     setRecording(true);
     try {
-      const video = await camera.current?.recordAsync({ maxDuration: MAX_SECONDS });
+      const video = await camera.current?.recordAsync({
+        maxDuration: MAX_SECONDS,
+      });
       if (video) {
         const seconds = (Date.now() - started) / 1000;
         setShots((current) => [
@@ -293,8 +168,6 @@ export default function CameraScreen() {
   }
 
   const canShoot = granted && ready;
-  const lastShot = shots[shots.length - 1];
-  const lastPhoto = shots.findLast((shot) => shot.kind === 'photo');
 
   return (
     <View style={styles.root}>
@@ -312,7 +185,6 @@ export default function CameraScreen() {
             enableTorch={torch}
             onCameraReady={() => setReady(true)}
           />
-          <LookLayers look={look} />
           <LiveStyle
             finder={finderRef}
             point={styleMode ? stylePoint : null}
@@ -358,9 +230,23 @@ export default function CameraScreen() {
         </View>
       ) : (
         <View style={styles.permission}>
-          <Pill secondary grow={false} icon="camera" onPress={turnOnCamera}>
-            Turn on camera
-          </Pill>
+          {/* Turned upright, as on the design, so the grid stays fine. */}
+          <View style={styles.gridFrame} pointerEvents="none">
+            <Image
+              source={GRID}
+              style={{
+                width: window.height,
+                height: Math.max(window.width, window.height * GRID_RATIO),
+                transform: [{ rotate: '90deg' }],
+              }}
+              contentFit="cover"
+            />
+          </View>
+          {cameraPermission && !cameraPermission.canAskAgain && (
+            <ThemedText type="caption" style={styles.status}>
+              Allow camera access in Settings to shoot.
+            </ThemedText>
+          )}
         </View>
       )}
 
@@ -373,19 +259,13 @@ export default function CameraScreen() {
       <View
         style={[
           styles.overlay,
-          { paddingTop: insets.top + Spacing.two, paddingBottom: TabBarSpace + insets.bottom },
+          {
+            paddingTop: insets.top + Spacing.two,
+            paddingBottom: TabBarSpace + insets.bottom,
+          },
         ]}
         pointerEvents="box-none">
         <View style={styles.top} pointerEvents="box-none">
-          <Pressable
-            onPress={toggleStyleMode}
-            accessibilityRole="button"
-            accessibilityLabel="Style an object"
-            accessibilityHint="Then tap something in the view to paint it in your artwork style"
-            accessibilityState={{ selected: styleMode }}
-            style={[styles.round, styles.styleToggle, styleMode && styles.roundOn]}>
-            <Icon name="sparkles" color={styleMode ? '#000000' : ON_DARK} />
-          </Pressable>
           <View style={[styles.timer, recording && styles.timerRecording]}>
             <ThemedText type="timecode" style={styles.onDark} accessibilityLiveRegion="none">
               {formatTime(Math.max(0, Math.ceil(MAX_SECONDS - elapsed))).slice(3)}
@@ -403,12 +283,7 @@ export default function CameraScreen() {
           )}
         </View>
 
-        <View style={styles.frame} pointerEvents="none">
-          <View style={[styles.corner, styles.topLeft]} />
-          <View style={[styles.corner, styles.topRight]} />
-          <View style={[styles.corner, styles.bottomLeft]} />
-          <View style={[styles.corner, styles.bottomRight]} />
-        </View>
+        <View style={styles.frame} pointerEvents="none" />
 
         <View style={styles.controls} pointerEvents="box-none">
           {status ? (
@@ -440,80 +315,9 @@ export default function CameraScreen() {
             })}
           </View>
 
-          <ScrollView
-            horizontal
-            showsHorizontalScrollIndicator={false}
-            snapToInterval={lookWidth + LOOK_GAP}
-            decelerationRate="fast"
-            onLayout={(event) => setLooksWidth(event.nativeEvent.layout.width)}
-            style={styles.looks}
-            contentContainerStyle={styles.looksRow}
-            accessibilityRole="radiogroup"
-            accessibilityLabel="Film look">
-            {lookWidth > 0 &&
-              LOOKS.map((option) => {
-                const selected = option.id === look.id;
-                return (
-                  <Pressable
-                    key={option.id}
-                    onPress={() => setLook(option)}
-                    accessibilityRole="radio"
-                    accessibilityLabel={option.name}
-                    accessibilityHint={`${option.contrast}. ${option.palette}. ${option.vibe}.`}
-                    accessibilityState={{ selected }}
-                    style={({ pressed }) => [
-                      styles.lookCard,
-                      { width: lookWidth },
-                      selected && styles.lookSelected,
-                      pressed && styles.pressed,
-                    ]}>
-                    <View style={styles.lookScene}>
-                      {lastPhoto ? (
-                        <Image
-                          source={{ uri: lastPhoto.uri }}
-                          style={StyleSheet.absoluteFill}
-                          contentFit="cover"
-                        />
-                      ) : (
-                        <LinearGradient colors={SAMPLE_SCENE} style={StyleSheet.absoluteFill} />
-                      )}
-                      <LookLayers look={option} />
-                    </View>
-                    <LinearGradient
-                      pointerEvents="none"
-                      colors={['rgba(0, 0, 0, 0)', 'rgba(0, 0, 0, 0.7)']}
-                      style={styles.lookScrim}
-                    />
-                    <ThemedText
-                      numberOfLines={1}
-                      maxFontSizeMultiplier={1.2}
-                      style={[styles.lookName, selected && styles.accent]}>
-                      {option.name}
-                    </ThemedText>
-                  </Pressable>
-                );
-              })}
-          </ScrollView>
-
           <View style={styles.bar}>
-            <Pressable
-              onPress={() => router.navigate('/storyboard')}
-              disabled={!lastShot}
-              accessibilityRole="button"
-              accessibilityLabel={
-                lastShot ? `${shots.length} shots, open storyboard` : 'No shots yet'
-              }
-              style={({ pressed }) => [styles.round, styles.thumb, pressed && styles.pressed]}>
-              {lastShot?.kind === 'photo' ? (
-                <Image
-                  source={{ uri: lastShot.uri }}
-                  style={StyleSheet.absoluteFill}
-                  contentFit="cover"
-                />
-              ) : lastShot ? (
-                <Icon name="play" color={ON_DARK} />
-              ) : null}
-            </Pressable>
+            {/* Balances the flip button so the shutter stays centred. */}
+            <View style={styles.roundSpacer} />
 
             <Pressable
               onPress={shoot}
@@ -525,13 +329,16 @@ export default function CameraScreen() {
                 !canShoot && styles.disabled,
                 pressed && styles.pressed,
               ]}>
-              <View
-                style={[
-                  styles.shutterCore,
-                  { backgroundColor: Colors.record },
-                  recording && styles.shutterRecording,
-                ]}
-              />
+              <View style={[styles.shutterCore, { backgroundColor: Colors.record }]}>
+                {/* The glow orb sits on black, so it's blended to drop the black. */}
+                <View style={[styles.orb, recording && styles.orbRecording]}>
+                  <Image
+                    source={recording ? ORB_RECORDING : ORB_READY}
+                    style={StyleSheet.absoluteFill}
+                    contentFit="cover"
+                  />
+                </View>
+              </View>
             </Pressable>
 
             <Pressable
@@ -612,12 +419,16 @@ export default function CameraScreen() {
   );
 }
 
-const CORNER = 26;
-
 const styles = StyleSheet.create({
   root: {
     flex: 1,
     backgroundColor: '#000000',
+  },
+  gridFrame: {
+    ...StyleSheet.absoluteFill,
+    alignItems: 'center',
+    justifyContent: 'center',
+    overflow: 'hidden',
   },
   permission: {
     ...StyleSheet.absoluteFill,
@@ -645,20 +456,19 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  styleToggle: {
-    position: 'absolute',
-    left: 0,
-    top: 0,
-  },
   torch: {
     position: 'absolute',
     right: 0,
     top: 0,
   },
   timer: {
+    minWidth: 79,
+    height: 29,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginTop: Spacing.two,
     paddingHorizontal: Spacing.three,
-    paddingVertical: Spacing.one,
-    borderRadius: 8,
+    borderRadius: 14.5,
     backgroundColor: CHIP,
   },
   timerRecording: {
@@ -672,16 +482,6 @@ const styles = StyleSheet.create({
     marginHorizontal: Spacing.four,
     marginVertical: Spacing.five,
   },
-  corner: {
-    position: 'absolute',
-    width: CORNER,
-    height: CORNER,
-    borderColor: ON_DARK_SOFT,
-  },
-  topLeft: { top: 0, left: 0, borderTopWidth: 2, borderLeftWidth: 2 },
-  topRight: { top: 0, right: 0, borderTopWidth: 2, borderRightWidth: 2 },
-  bottomLeft: { bottom: 0, left: 0, borderBottomWidth: 2, borderLeftWidth: 2 },
-  bottomRight: { bottom: 0, right: 0, borderBottomWidth: 2, borderRightWidth: 2 },
   controls: {
     alignItems: 'center',
     gap: Spacing.three,
@@ -693,10 +493,10 @@ const styles = StyleSheet.create({
   zooms: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: Spacing.two,
-    padding: Spacing.one,
-    borderRadius: 24,
-    backgroundColor: CHIP,
+    gap: 6,
+    padding: 5,
+    borderRadius: 999,
+    backgroundColor: '#1A1A1A',
   },
   zoom: {
     width: 32,
@@ -704,15 +504,12 @@ const styles = StyleSheet.create({
     borderRadius: 16,
     alignItems: 'center',
     justifyContent: 'center',
-    backgroundColor: 'rgba(255, 255, 255, 0.12)',
+    backgroundColor: RAISED,
   },
-  zoomSelected: {
-    width: 40,
-    height: 40,
-    borderRadius: 20,
-  },
+  zoomSelected: {},
   zoomText: {
     color: ON_DARK,
+    fontSize: 14,
     fontWeight: 600,
   },
   accent: {
@@ -790,45 +587,6 @@ const styles = StyleSheet.create({
   },
   viewfinder: {
     ...StyleSheet.absoluteFill,
-    // Keeps the look layers blending with the camera feed only.
-    isolation: 'isolate',
-  },
-  looks: {
-    alignSelf: 'stretch',
-    flexGrow: 0,
-  },
-  looksRow: {
-    gap: LOOK_GAP,
-  },
-  lookCard: {
-    aspectRatio: 16 / 9,
-    borderRadius: 10,
-    overflow: 'hidden',
-    borderWidth: 2,
-    borderColor: 'rgba(255, 255, 255, 0.18)',
-    justifyContent: 'flex-end',
-  },
-  lookSelected: {
-    borderColor: ACCENT,
-  },
-  lookScene: {
-    ...StyleSheet.absoluteFill,
-    isolation: 'isolate',
-  },
-  lookScrim: {
-    position: 'absolute',
-    left: 0,
-    right: 0,
-    bottom: 0,
-    height: '55%',
-  },
-  lookName: {
-    color: ON_DARK,
-    fontSize: 11,
-    lineHeight: 14,
-    fontWeight: 600,
-    paddingHorizontal: 6,
-    paddingBottom: 4,
   },
   bar: {
     alignSelf: 'stretch',
@@ -843,33 +601,40 @@ const styles = StyleSheet.create({
     borderRadius: 24,
     alignItems: 'center',
     justifyContent: 'center',
-    backgroundColor: 'rgba(255, 255, 255, 0.16)',
+    backgroundColor: RAISED,
+  },
+  roundSpacer: {
+    width: 48,
+    height: 48,
   },
   roundOn: {
     backgroundColor: ACCENT,
   },
-  thumb: {
-    overflow: 'hidden',
-  },
   shutter: {
-    width: 76,
-    height: 76,
-    borderRadius: 38,
+    width: 77,
+    height: 77,
+    borderRadius: 38.5,
     borderWidth: 4,
-    borderColor: ON_DARK,
+    borderColor: 'rgba(255, 255, 255, 0.55)',
     alignItems: 'center',
     justifyContent: 'center',
   },
   shutterCore: {
-    width: 60,
-    height: 60,
-    borderRadius: 30,
-    backgroundColor: ON_DARK,
+    width: 61,
+    height: 61,
+    borderRadius: 30.5,
+    overflow: 'hidden',
+    alignItems: 'center',
+    justifyContent: 'center',
   },
-  shutterRecording: {
-    width: 30,
-    height: 30,
-    borderRadius: 8,
+  orb: {
+    width: 67,
+    height: 66,
+  },
+  orbRecording: {
+    width: 71,
+    height: 69,
+    mixBlendMode: 'color-dodge',
   },
   disabled: {
     opacity: 0.4,

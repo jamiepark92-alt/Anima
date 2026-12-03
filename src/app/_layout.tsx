@@ -1,6 +1,7 @@
 import { DefaultTheme, Stack, ThemeProvider } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 
+import { LoadingScreen } from '@/components/loading-screen';
 import { Colors } from '@/constants/theme';
 import { StudioProvider } from '@/state/studio';
 
@@ -15,6 +16,7 @@ export default function RootLayout() {
       <StudioProvider>
         <StatusBar style="dark" />
         <Stack screenOptions={{ headerShown: false, animation: 'fade' }} />
+        <LoadingScreen />
       </StudioProvider>
     </ThemeProvider>
   );

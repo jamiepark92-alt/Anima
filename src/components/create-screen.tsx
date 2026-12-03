@@ -1,20 +1,21 @@
 import { Image } from 'expo-image';
 import * as ImagePicker from 'expo-image-picker';
+import { LinearGradient } from 'expo-linear-gradient';
 import { router, useIsFocused } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
-import { useMemo, useState } from 'react';
+import { useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { sampleArtwork } from '@/avatar/sample-artwork';
-import { DEFAULT_STYLE, readStyle, type StyleValues } from '@/avatar/style';
 import { DescribeSheet } from '@/components/describe-sheet';
 import { RecordStage } from '@/components/record-stage';
 import { Icon } from '@/components/icon';
+import { SplatView } from '@/components/splat-view';
 import { ThemedText } from '@/components/themed-text';
-import { TickSlider } from '@/components/ui';
 import { BOX, INK, LINE, PAPER, WirePill } from '@/components/wire';
 import { Colors, Gutter, MaxContentWidth, Spacing, TabBarSpace } from '@/constants/theme';
+import { makeSplat } from '@/props/make-splat';
 import { useStudio } from '@/state/studio';
 
 const MAX_ART = 4;
@@ -35,12 +36,7 @@ const CHIP_SPOTS = [
   { right: '12%', top: '14%' },
 ] as const;
 
-const SECTIONS = [
-  { key: 'character', label: 'Character' },
-  { key: 'props', label: 'Props' },
-  { key: 'set', label: 'Set' },
-] as const;
-type Section = (typeof SECTIONS)[number]['key'];
+type Section = 'character' | 'props' | 'set';
 
 const LIBRARY = {
   props: {
@@ -83,11 +79,35 @@ function Library({
   items: string[];
   setItems: (update: (current: string[]) => string[]) => void;
 }) {
+  const { splats, addSplat, removeSplat } = useStudio();
   const [selected, setSelected] = useState(0);
   const [describing, setDescribing] = useState(false);
+  // Props being turned into 3D splats, and the last thing that went wrong doing it.
+  const [making, setMaking] = useState<string[]>([]);
+  const [failed, setFailed] = useState<{ uri: string; message: string } | null>(null);
+  const [flat, setFlat] = useState(false);
   const copy = LIBRARY[kind];
   const index = Math.min(selected, items.length - 1);
   const current = items[index];
+  const splat = kind === 'props' && current ? splats[current] : undefined;
+  const busy = !!current && making.includes(current);
+  const problem = failed && failed.uri === current ? failed.message : '';
+
+  async function makeThreeD(uri: string) {
+    setFailed(null);
+    setFlat(false);
+    setMaking((list) => [...list, uri]);
+    try {
+      addSplat(uri, await makeSplat(uri));
+    } catch (error) {
+      setFailed({
+        uri,
+        message: error instanceof Error ? error.message : 'The 3D prop could not be made.',
+      });
+    } finally {
+      setMaking((list) => list.filter((u) => u !== uri));
+    }
+  }
 
   async function add() {
     const result = await ImagePicker.launchImageLibraryAsync({
@@ -102,6 +122,7 @@ function Library({
 
   function remove(uri: string) {
     setItems((existing) => existing.filter((item) => item !== uri));
+    removeSplat(uri);
     setSelected((i) => Math.max(0, i - 1));
   }
 
@@ -110,12 +131,20 @@ function Library({
       <View style={styles.stage}>
         {current ? (
           <View style={[styles.preview, kind === 'set' ? styles.previewSet : styles.previewProp]}>
-            <Image
-              source={{ uri: current }}
-              style={StyleSheet.absoluteFill}
-              contentFit={kind === 'set' ? 'cover' : 'contain'}
-              accessibilityLabel={`${copy.noun} ${index + 1}`}
-            />
+            {splat && !flat ? (
+              <SplatView
+                uri={splat}
+                style={StyleSheet.absoluteFill}
+                accessibilityLabel={`${copy.noun} ${index + 1} in 3D`}
+              />
+            ) : (
+              <Image
+                source={{ uri: current }}
+                style={StyleSheet.absoluteFill}
+                contentFit={kind === 'set' ? 'cover' : 'contain'}
+                accessibilityLabel={`${copy.noun} ${index + 1}`}
+              />
+            )}
           </View>
         ) : (
           <>
@@ -135,12 +164,33 @@ function Library({
         <ThemedText type="caption" style={styles.count}>
           {items.length} {items.length === 1 ? copy.noun : `${copy.noun}s`}
         </ThemedText>
-        {current ? (
-          <WirePill icon="close" onPress={() => remove(current)}>
-            Remove
-          </WirePill>
-        ) : null}
+        <View style={styles.pillGroup}>
+          {kind === 'props' && current ? (
+            splat ? (
+              <WirePill icon="cube" selected={!flat} onPress={() => setFlat((f) => !f)}>
+                3D
+              </WirePill>
+            ) : (
+              <WirePill icon="cube" disabled={busy} onPress={() => makeThreeD(current)}>
+                {busy ? 'Making 3D…' : 'Make 3D'}
+              </WirePill>
+            )
+          ) : null}
+          {current ? (
+            <WirePill icon="close" onPress={() => remove(current)}>
+              Remove
+            </WirePill>
+          ) : null}
+        </View>
       </View>
+      {busy || problem ? (
+        <ThemedText
+          type="caption"
+          accessibilityLiveRegion="polite"
+          style={[styles.splatNote, problem && !busy ? styles.splatProblem : null]}>
+          {busy ? 'Building a 3D version. This takes about a minute.' : problem}
+        </ThemedText>
+      ) : null}
 
       <ScrollView
         horizontal
@@ -189,6 +239,8 @@ function Library({
         onCreated={(uri) => {
           setSelected(items.length);
           setItems((existing) => [...existing, uri]);
+          // A described prop goes straight on to 3D.
+          if (kind === 'props') makeThreeD(uri);
         }}
       />
     </>
@@ -197,22 +249,15 @@ function Library({
 
 export default function CreateScreen() {
   const insets = useSafeAreaInsets();
-  const { artworks, setArtworks, overrides, setOverrides, props, setProps, sets, setSets } =
-    useStudio();
-  const [section, setSection] = useState<Section>('character');
+  const { artworks, setArtworks, setOverrides, props, setProps, sets, setSets } = useStudio();
+  // Only Character has a screen in this design; Props and Setting are kept for later.
+  const [section] = useState<Section>('character');
+  // Where the open camera area sits on screen, so the record button and hint can sit in it.
+  const [finder, setFinder] = useState({ top: 0, bottom: 0 });
+  const [screenHeight, setScreenHeight] = useState(0);
   const [describing, setDescribing] = useState(false);
   const isFocused = useIsFocused();
   const [status, setStatus] = useState('');
-  const [showStyle, setShowStyle] = useState(false);
-
-  const samples = artworks.map((a) => a.sample);
-  const analysed = useMemo(
-    () => (samples.length ? readStyle(samples) : DEFAULT_STYLE),
-    // The samples are immutable, so the list of artworks identifies them.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [artworks],
-  );
-  const style = { ...analysed, ...overrides };
 
   async function addArtwork() {
     setStatus('');
@@ -252,27 +297,53 @@ export default function CreateScreen() {
     setOverrides(() => ({}));
   }
 
-  function adjust(key: keyof StyleValues, value: number) {
-    setOverrides((current) => ({ ...current, [key]: value }));
-  }
-
   // A recorded or uploaded clip goes straight to Animate, which wraps the artwork round you.
   function animateClip(uri: string) {
     router.push({ pathname: '/animate', params: { clip: uri } });
   }
 
-  async function uploadClip() {
-    setStatus('');
-    const result = await ImagePicker.launchImageLibraryAsync({ mediaTypes: ['videos'] });
-    if (!result.canceled) animateClip(result.assets[0].uri);
-  }
-
   const emptySlots = Math.max(0, MAX_ART - artworks.length - 1);
 
+  const character = section === 'character';
+
   return (
-    <View style={styles.root}>
+    <View
+      style={styles.root}
+      onLayout={({ nativeEvent: { layout } }) => setScreenHeight(layout.height)}>
       {isFocused && <StatusBar style="light" />}
+      {character && (
+        <>
+          <LinearGradient
+            pointerEvents="none"
+            colors={['#000000', '#222121']}
+            style={styles.backdrop}
+          />
+          {/* On Character the camera fills the page; everything else floats on top of it. */}
+          <RecordStage
+            active={isFocused}
+            ready={artworks.length > 0}
+            art={artworks[0]?.uri}
+            onRecorded={animateClip}
+            onStatus={setStatus}
+            fullBleed={{
+              top: finder.top,
+              bottom: Math.max(0, screenHeight - finder.bottom),
+            }}
+          />
+          <LinearGradient
+            pointerEvents="none"
+            colors={['rgba(0, 0, 0, 0.6)', 'rgba(0, 0, 0, 0)']}
+            style={[styles.fadeTop, { height: insets.top + 110 }]}
+          />
+          <LinearGradient
+            pointerEvents="none"
+            colors={['rgba(0, 0, 0, 0)', 'rgba(0, 0, 0, 0.78)']}
+            style={styles.fadeBottom}
+          />
+        </>
+      )}
       <View
+        pointerEvents="box-none"
         style={[
           styles.page,
           {
@@ -280,11 +351,9 @@ export default function CreateScreen() {
             paddingBottom: TabBarSpace + insets.bottom,
           },
         ]}>
-        <View style={styles.top}>
-          <ThemedText type="title" accessibilityRole="header" style={styles.title}>
-            Artwork
-          </ThemedText>
-        </View>
+        <ThemedText accessibilityRole="header" style={styles.title}>
+          Art
+        </ThemedText>
 
         {section === 'props' ? (
           <Library kind="props" items={props} setItems={setProps} />
@@ -292,14 +361,13 @@ export default function CreateScreen() {
           <Library kind="set" items={sets} setItems={setSets} />
         ) : (
           <>
-            <View style={[styles.stage, styles.stageCamera]}>
-              <RecordStage
-                active={isFocused && section === 'character'}
-                ready={artworks.length > 0}
-                onRecorded={animateClip}
-                onStatus={setStatus}
-              />
-
+            {/* The open camera area between the title and the controls below it. */}
+            <View
+              style={styles.stage}
+              pointerEvents="box-none"
+              onLayout={({ nativeEvent: { layout } }) =>
+                setFinder({ top: layout.y, bottom: layout.y + layout.height })
+              }>
               {artworks.map((art, i) => (
                 <Pressable
                   key={art.uri}
@@ -314,32 +382,6 @@ export default function CreateScreen() {
                   </View>
                 </Pressable>
               ))}
-
-              {showStyle && (
-                <View style={styles.panel}>
-                  <TickSlider
-                    label="Outline"
-                    low="Soft"
-                    high="Bold"
-                    value={style.line}
-                    onChange={(v) => adjust('line', v)}
-                  />
-                  <TickSlider
-                    label="Detail"
-                    low="Simple"
-                    high="Complex"
-                    value={style.detail}
-                    onChange={(v) => adjust('detail', v)}
-                  />
-                  <TickSlider
-                    label="Texture"
-                    low="Clean"
-                    high="Grainy"
-                    value={style.texture}
-                    onChange={(v) => adjust('texture', v)}
-                  />
-                </View>
-              )}
             </View>
 
             {status ? (
@@ -347,23 +389,6 @@ export default function CreateScreen() {
                 {status}
               </ThemedText>
             ) : null}
-
-            <View style={styles.pills}>
-              <View style={styles.pillGroup}>
-                <WirePill
-                  icon="style"
-                  selected={showStyle}
-                  onPress={() => setShowStyle(!showStyle)}>
-                  Style
-                </WirePill>
-                <WirePill icon="upload" disabled={!artworks.length} onPress={uploadClip}>
-                  Upload video
-                </WirePill>
-              </View>
-              <ThemedText type="caption" style={styles.count}>
-                {artworks.length} of {MAX_ART} artworks
-              </ThemedText>
-            </View>
 
             <ScrollView
               horizontal
@@ -427,28 +452,6 @@ export default function CreateScreen() {
             />
           </>
         )}
-
-        {/* Sits just above the tab bar, so the sections switch within thumb reach. */}
-        <View style={styles.segments} accessibilityRole="tablist">
-          {SECTIONS.map((option) => {
-            const selected = option.key === section;
-            return (
-              <Pressable
-                key={option.key}
-                onPress={() => setSection(option.key)}
-                accessibilityRole="tab"
-                accessibilityState={{ selected }}
-                style={[styles.segment, selected && styles.segmentSelected]}>
-                <ThemedText
-                  type="caption"
-                  maxFontSizeMultiplier={1.3}
-                  style={[styles.segmentText, selected && { color: BOX }]}>
-                  {option.label}
-                </ThemedText>
-              </Pressable>
-            );
-          })}
-        </View>
       </View>
     </View>
   );
@@ -474,11 +477,31 @@ const styles = StyleSheet.create({
     paddingHorizontal: Gutter,
   },
   title: {
+    alignSelf: 'center',
+    fontSize: 24,
+    lineHeight: 44,
+    fontWeight: 500,
     color: INK,
   },
-  stageCamera: {
-    marginHorizontal: Gutter,
-    paddingHorizontal: 0,
+  backdrop: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    top: 0,
+    height: '61%',
+  },
+  fadeTop: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    top: 0,
+  },
+  fadeBottom: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    bottom: 0,
+    height: '48%',
   },
   stage: {
     flex: 1,
@@ -496,31 +519,6 @@ const styles = StyleSheet.create({
   },
   muted: {
     color: MUTED,
-  },
-  segments: {
-    alignSelf: 'center',
-    flexDirection: 'row',
-    padding: 2,
-    borderRadius: 16,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: 'rgba(255, 255, 255, 0.5)',
-    backgroundColor: BOX,
-  },
-  segment: {
-    minHeight: 26,
-    paddingHorizontal: Spacing.three - 4,
-    borderRadius: 14,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  segmentSelected: {
-    backgroundColor: INK,
-  },
-  segmentText: {
-    color: INK,
-    fontSize: 12,
-    lineHeight: 16,
-    fontWeight: 600,
   },
   preview: {
     width: '100%',
@@ -611,16 +609,20 @@ const styles = StyleSheet.create({
   },
   count: {
     color: INK,
+    fontSize: 15,
+    fontWeight: 500,
   },
   ink: {
     color: INK,
   },
+  // Lifted off the tab bar so the slots sit just under the backdrop, as on the board.
   carousel: {
     flexGrow: 0,
+    marginBottom: 80,
   },
   cards: {
-    gap: Spacing.three - 4,
-    paddingHorizontal: Gutter,
+    gap: 20,
+    paddingHorizontal: 29,
     // Room for the cards' soft shadows, which the scroll view would otherwise clip.
     paddingVertical: Spacing.two,
   },
@@ -690,6 +692,13 @@ const styles = StyleSheet.create({
   },
   disabled: {
     opacity: 0.35,
+  },
+  splatNote: {
+    color: MUTED,
+    textAlign: 'center',
+  },
+  splatProblem: {
+    color: '#FF6961',
   },
   pressed: {
     opacity: 0.6,

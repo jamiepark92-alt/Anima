@@ -1,7 +1,9 @@
 import type { ImageProps } from 'expo-image';
-import { createContext, use, useMemo, useState, type ReactNode } from 'react';
+import { createContext, use, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 
 import type { ArtworkSample, StyleValues } from '@/avatar/style';
+import { loadBoard, saveBoard } from '@/state/board';
+import { keepImage, loadLibrary, saveLibrary } from '@/state/library';
 
 export type Artwork = { uri: string; sample: ArtworkSample };
 export type Shot = { id: string; kind: 'photo' | 'video'; uri: string; seconds?: number };
@@ -20,6 +22,31 @@ export type Panel = {
   time: number | null;
   note: string;
   takes: Take[];
+  // How the panel plays in the cut; missing means the defaults. Kept apart from the takes so
+  // switching the main take keeps the edit.
+  edit?: PanelEdit;
+};
+
+export type Transition = 'cut' | 'fade' | 'dissolve' | 'wipe';
+export type PanelEdit = {
+  // Seconds the panel stays on screen, before speed.
+  length: number;
+  speed: number;
+  // A film look id from the camera, or null for none.
+  look: string | null;
+  zoom: number;
+  flipped: boolean;
+  // How this panel comes in from the one before.
+  transition: Transition;
+};
+
+export const DEFAULT_EDIT: PanelEdit = {
+  length: 3,
+  speed: 1,
+  look: null,
+  zoom: 1,
+  flipped: false,
+  transition: 'cut',
 };
 
 type Studio = {
@@ -39,6 +66,10 @@ type Studio = {
   setProps: (update: (current: string[]) => string[]) => void;
   sets: string[];
   setSets: (update: (current: string[]) => string[]) => void;
+  // 3D Gaussian splats made from props, keyed by the prop's address.
+  splats: Record<string, string>;
+  addSplat: (prop: string, splat: string) => void;
+  removeSplat: (prop: string) => void;
 };
 
 const StudioContext = createContext<Studio | null>(null);
@@ -51,6 +82,103 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   const [panels, setPanels] = useState<Panel[]>([]);
   const [props, setProps] = useState<string[]>([]);
   const [sets, setSets] = useState<string[]>([]);
+  const [splats, setSplats] = useState<Record<string, string>>({});
+  // A prop's address changes once it's saved; a splat that finishes later still finds it.
+  const renamed = useRef(new Map<string, string>());
+  // The Artwork tab's uploads are saved on the device and come back on the next launch;
+  // they're only removed when the user deletes them.
+  const [restored, setRestored] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    loadLibrary()
+      .then((saved) => {
+        if (cancelled || !saved) return;
+        setArtworks((current) => (current.length ? current : saved.artworks));
+        setProps((current) => (current.length ? current : saved.props));
+        setSets((current) => (current.length ? current : saved.sets));
+        setSplats((current) =>
+          Object.keys(current).length
+            ? current
+            : Object.fromEntries(saved.splats.map((s) => [s.prop, s.splat])),
+        );
+      })
+      .catch((error) => console.warn('[library] could not load saved artwork:', error))
+      .finally(() => !cancelled && setRestored(true));
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!restored) return;
+    let cancelled = false;
+    (async () => {
+      // Copy anything new into lasting storage, then swap its temporary address for the
+      // saved one; the next pass (with nothing new) writes the list.
+      const swap = new Map<string, string>();
+      for (const uri of [...artworks.map((a) => a.uri), ...props, ...sets, ...Object.values(splats)]) {
+        const kept = await keepImage(uri);
+        if (kept !== uri) swap.set(uri, kept);
+      }
+      if (cancelled) return;
+      if (swap.size) {
+        const to = (uri: string) => swap.get(uri) ?? uri;
+        setArtworks((current) => current.map((a) => ({ ...a, uri: to(a.uri) })));
+        setProps((current) => current.map(to));
+        setSets((current) => current.map(to));
+        setSplats((current) =>
+          Object.fromEntries(Object.entries(current).map(([prop, splat]) => [to(prop), to(splat)])),
+        );
+        for (const [from, kept] of swap) renamed.current.set(from, kept);
+        return;
+      }
+      await saveLibrary({
+        artworks,
+        props,
+        sets,
+        splats: Object.entries(splats)
+          .filter(([prop]) => props.includes(prop))
+          .map(([prop, splat]) => ({ prop, splat })),
+      });
+    })().catch((error) => console.warn('[library] could not save artwork:', error));
+    return () => {
+      cancelled = true;
+    };
+  }, [restored, artworks, props, sets, splats]);
+
+  const addSplat = useCallback((prop: string, splat: string) => {
+    setSplats((current) => ({ ...current, [renamed.current.get(prop) ?? prop]: splat }));
+  }, []);
+  const removeSplat = useCallback((prop: string) => {
+    setSplats(({ [prop]: _gone, ...rest }) => rest);
+  }, []);
+
+  // The storyboard is saved too, so a relaunch doesn't empty the board: takes, the main
+  // take, narration and edits all come back.
+  const [boardRestored, setBoardRestored] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    loadBoard()
+      .then((saved) => {
+        if (!cancelled && saved?.length) setPanels((current) => (current.length ? current : saved));
+      })
+      .catch((error) => console.warn('[board] could not load the storyboard:', error))
+      .finally(() => !cancelled && setBoardRestored(true));
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!boardRestored) return;
+    // Wait for a pause so typing narration doesn't write on every key.
+    const timer = setTimeout(() => {
+      saveBoard(panels).catch((error) => console.warn('[board] could not save:', error));
+    }, 400);
+    return () => clearTimeout(timer);
+  }, [boardRestored, panels]);
 
   const value = useMemo(
     () => ({
@@ -68,8 +196,11 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       setProps,
       sets,
       setSets,
+      splats,
+      addSplat,
+      removeSplat,
     }),
-    [photo, artworks, overrides, shots, panels, props, sets],
+    [photo, artworks, overrides, shots, panels, props, sets, splats, addSplat, removeSplat],
   );
 
   return <StudioContext value={value}>{children}</StudioContext>;
