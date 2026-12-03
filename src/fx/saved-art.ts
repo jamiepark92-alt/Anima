@@ -1,0 +1,100 @@
+import { Directory, File, Paths } from 'expo-file-system';
+
+// Artwork worn in Live FX, kept in the app's documents so it is still there after the app restarts
+// (the Character tab's artwork lives only in memory). Holds pictures picked in Live FX and copies
+// of the Character tab's artwork. index.json maps each source to its saved copy, so nothing is
+// saved twice.
+// 'fx-art': worn on the face or shirt. 'fx-props': held in the hand.
+export type SavedKind = 'fx-art' | 'fx-props';
+const folder = (kind: SavedKind) => new Directory(Paths.document, kind);
+const indexFile = (kind: SavedKind) => new File(folder(kind), 'index.json');
+
+// `name`: what a made prop was called ("red fireball"), to ask for it by voice.
+type Index = { source: string; file: string; name?: string }[];
+
+// A short key for a source URI (data: URIs can be megabytes long).
+function keyOf(uri: string) {
+  return `${uri.length}:${uri.slice(0, 40)}:${uri.slice(-80)}`;
+}
+
+async function readIndex(kind: SavedKind): Promise<Index> {
+  const file = indexFile(kind);
+  if (!file.exists) return [];
+  try {
+    return JSON.parse(await file.text()) as Index;
+  } catch {
+    return [];
+  }
+}
+
+// Saved artwork, oldest first, with names where known.
+export async function listSavedEntries(kind: SavedKind = 'fx-art'): Promise<{ uri: string; name: string }[]> {
+  const dir = folder(kind);
+  if (!dir.exists) return [];
+  const index = await readIndex(kind);
+  return index
+    .map((entry) => ({ file: new File(dir, entry.file), name: entry.name ?? '' }))
+    .filter((e) => e.file.exists)
+    .map((e) => ({ uri: e.file.uri, name: e.name }));
+}
+
+// Saved artwork, oldest first, as file:// URIs.
+export async function listSavedArt(kind: SavedKind = 'fx-art'): Promise<string[]> {
+  const dir = folder(kind);
+  if (!dir.exists) return [];
+  const index = await readIndex(kind);
+  return index.map((entry) => new File(dir, entry.file)).filter((f) => f.exists).map((f) => f.uri);
+}
+
+function bytesFromBase64(base64: string) {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+
+// Saves a copy of an image (file:// or data: URI) unless it was saved before; returns its file:// URI.
+export async function saveArt(uri: string, kind: SavedKind = 'fx-art', name?: string): Promise<string> {
+  const dir = folder(kind);
+  if (!dir.exists) dir.create({ idempotent: true, intermediates: true });
+  const index = await readIndex(kind);
+  const key = keyOf(uri);
+  const known = index.find((entry) => entry.source === key);
+  if (known && new File(dir, known.file).exists) {
+    if (name && known.name !== name) {
+      known.name = name;
+      await indexFile(kind).write(JSON.stringify(index));
+    }
+    return new File(dir, known.file).uri;
+  }
+
+  const extension = uri.startsWith('data:image/png') || uri.toLowerCase().endsWith('.png') ? 'png' : 'jpg';
+  const fileName = `${Date.now()}-${Math.round(Math.random() * 1e6)}.${extension}`;
+  const target = new File(dir, fileName);
+  if (uri.startsWith('data:')) {
+    target.create();
+    await target.write(bytesFromBase64(uri.slice(uri.indexOf(',') + 1)));
+  } else {
+    await new File(uri).copy(target);
+  }
+  const next = [...index.filter((entry) => entry.source !== key), { source: key, file: fileName, ...(name ? { name } : {}) }];
+  const file = indexFile(kind);
+  if (!file.exists) file.create();
+  await file.write(JSON.stringify(next));
+  return target.uri;
+}
+
+// Deletes the saved copy of a source picture (removed in the Artwork screen), if there is one.
+export async function forgetArt(sourceUri: string, kind: SavedKind = 'fx-art') {
+  const index = await readIndex(kind);
+  const known = index.find((entry) => entry.source === keyOf(sourceUri));
+  if (known) await removeArt(new File(folder(kind), known.file).uri, kind);
+}
+
+export async function removeArt(savedUri: string, kind: SavedKind = 'fx-art') {
+  const index = await readIndex(kind);
+  const file = new File(savedUri);
+  const next = index.filter((entry) => new File(folder(kind), entry.file).uri !== file.uri);
+  if (file.exists) file.delete();
+  await indexFile(kind).write(JSON.stringify(next));
+}

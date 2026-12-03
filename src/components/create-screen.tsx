@@ -16,7 +16,15 @@ import { ThemedText } from '@/components/themed-text';
 import { BOX, INK, LINE, PAPER, WirePill } from '@/components/wire';
 import { Colors, Gutter, MaxContentWidth, Spacing, TabBarSpace } from '@/constants/theme';
 import { makeSplat } from '@/props/make-splat';
+import { forgetArt, saveArt } from '@/fx/saved-art';
 import { useStudio } from '@/state/studio';
+
+// Saves the picture where Live FX keeps its art, then opens Live FX holding (prop) or wearing
+// (art) it. The saved file:// path is passed, not the picture: generated ones are megabytes.
+async function openInLiveFx(uri: string, as: 'prop' | 'art') {
+  const saved = await saveArt(uri, as === 'prop' ? 'fx-props' : 'fx-art');
+  router.push({ pathname: '/fx', params: { [as]: saved } });
+}
 
 const MAX_ART = 4;
 const MIN_ART = 3;
@@ -123,6 +131,7 @@ function Library({
   function remove(uri: string) {
     setItems((existing) => existing.filter((item) => item !== uri));
     removeSplat(uri);
+    if (kind === 'props') void forgetArt(uri, 'fx-props').catch(() => {});
     setSelected((i) => Math.max(0, i - 1));
   }
 
@@ -175,6 +184,11 @@ function Library({
                 {busy ? 'Making 3D…' : 'Make 3D'}
               </WirePill>
             )
+          ) : null}
+          {kind === 'props' && current ? (
+            <WirePill icon="sparkles" onPress={() => void openInLiveFx(current, 'prop').catch(() => {})}>
+              Use in Live FX
+            </WirePill>
           ) : null}
           {current ? (
             <WirePill icon="close" onPress={() => remove(current)}>
@@ -292,8 +306,10 @@ export default function CreateScreen() {
     }
   }
 
+  // Removed here and from Live FX (its saved copy).
   function removeArtwork(uri: string) {
     setArtworks((current) => current.filter((a) => a.uri !== uri));
+    void forgetArt(uri).catch(() => {});
     setOverrides(() => ({}));
   }
 
@@ -390,6 +406,20 @@ export default function CreateScreen() {
               </ThemedText>
             ) : null}
 
+            {artworks.length ? (
+              <View style={styles.pillGroup}>
+                <WirePill
+                  icon="sparkles"
+                  onPress={() =>
+                    void openInLiveFx(artworks[artworks.length - 1].uri, 'art').catch(() =>
+                      setStatus('That artwork could not be saved for Live FX.'),
+                    )
+                  }>
+                  Live FX
+                </WirePill>
+              </View>
+            ) : null}
+
             <ScrollView
               horizontal
               showsHorizontalScrollIndicator={false}
@@ -410,6 +440,14 @@ export default function CreateScreen() {
                       {i + 1}
                     </ThemedText>
                   </View>
+                  <Pressable
+                    onPress={() => removeArtwork(art.uri)}
+                    hitSlop={8}
+                    accessibilityRole="button"
+                    accessibilityLabel={`Delete artwork ${i + 1}`}
+                    style={styles.cardDelete}>
+                    <Icon name="close" size={14} color="#FFFFFF" />
+                  </Pressable>
                 </View>
               ))}
               {artworks.length < MAX_ART && (
@@ -448,7 +486,15 @@ export default function CreateScreen() {
               kind="character"
               visible={describing}
               onClose={() => setDescribing(false)}
-              onCreated={addDescribedArtwork}
+              onCreated={(uri, as) => {
+                // "…give me it as a prop": goes to Props, shown there.
+                if (as === 'props') {
+                  setProps((existing) => [...existing, uri]);
+                  setSection('props');
+                  return;
+                }
+                return addDescribedArtwork(uri);
+              }}
             />
           </>
         )}
@@ -458,6 +504,17 @@ export default function CreateScreen() {
 }
 
 const styles = StyleSheet.create({
+  cardDelete: {
+    position: 'absolute',
+    top: 6,
+    right: 6,
+    width: 28,
+    height: 28,
+    borderRadius: 14,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: 'rgba(0, 0, 0, 0.65)',
+  },
   root: {
     flex: 1,
     backgroundColor: PAPER,
@@ -599,12 +656,15 @@ const styles = StyleSheet.create({
   },
   pillGroup: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
+    flexShrink: 1,
     gap: Spacing.two,
   },
   pills: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
+    gap: Spacing.two,
     paddingHorizontal: Gutter,
   },
   count: {

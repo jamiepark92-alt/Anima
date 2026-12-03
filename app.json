@@ -9,7 +9,10 @@
     "userInterfaceStyle": "light",
     "ios": {
       "icon": "./assets/expo.icon",
-      "bundleIdentifier": "com.jamiepark.anima"
+      "bundleIdentifier": "com.jamiepark.anima",
+      "infoPlist": {
+        "NSSpeechRecognitionUsageDescription": "Anima listens for \"Anima, \u2026\" voice commands while you film, so you can add effects and start recording hands-free. Speech is recognised on your phone."
+      }
     },
     "android": {
       "adaptiveIcon": {

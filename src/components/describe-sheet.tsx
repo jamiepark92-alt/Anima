@@ -1,20 +1,30 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   KeyboardAvoidingView,
   Modal,
   Platform,
   Pressable,
+  ScrollView,
   StyleSheet,
   TextInput,
   View,
 } from 'react-native';
+import { Image } from 'expo-image';
+import { ImageManipulator, SaveFormat } from 'expo-image-manipulator';
+import * as ImagePicker from 'expo-image-picker';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import { canDictate, startDictation } from '@/components/dictation';
 import { Icon } from '@/components/icon';
 import { ThemedText } from '@/components/themed-text';
 import { BOX, INK } from '@/components/wire';
+import { listSavedArt, removeArt, saveArt } from '@/fx/saved-art';
+import { useStudio } from '@/state/studio';
 import { Gutter, Spacing } from '@/constants/theme';
+
+// The Expo server on the Mac (a release build has no origin of its own for relative /api links).
+const API = process.env.EXPO_PUBLIC_API_URL?.replace(/\/$/, '') ?? '';
 
 export type DescribeKind = 'character' | 'props' | 'set';
 
@@ -35,6 +45,21 @@ const COPY: Record<DescribeKind, { title: string; placeholder: string }> = {
 
 const MUTED = '#8E8E93';
 
+// A style picture for the server: at most 1024 pixels wide, as a JPEG data: URI.
+async function referenceData(uri: string) {
+  try {
+    const context = ImageManipulator.manipulate(uri, { maxWidth: 2048, maxHeight: 2048 });
+    context.resize({ width: 1024, height: null });
+    const image = await context.renderAsync();
+    const saved = await image.saveAsync({ format: SaveFormat.JPEG, compress: 0.85, base64: true });
+    if (saved.base64) return `data:image/jpeg;base64,${saved.base64}`;
+  } catch {
+    // Falls through: a picture that is already a data: URI (a drawing made here) goes as it is.
+  }
+  if (uri.startsWith('data:image/')) return uri;
+  throw new Error('That picture could not be read.');
+}
+
 // A sheet where you type or dictate (with the keyboard's microphone) what to make.
 export function DescribeSheet({
   kind,
@@ -45,48 +70,132 @@ export function DescribeSheet({
   kind: DescribeKind;
   visible: boolean;
   onClose: () => void;
-  onCreated: (uri: string) => Promise<void> | void;
+  // `as`: what was made; a character sheet makes a prop when the request says so ("…as a prop").
+  onCreated: (uri: string, as: DescribeKind) => Promise<void> | void;
 }) {
   const insets = useSafeAreaInsets();
   const [text, setText] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const copy = COPY[kind];
+  // Optional style picture ("a fireball like my painting"): the Character artwork, or one from Photos.
+  const { artworks, setArtworks } = useStudio();
+  const [picked, setPicked] = useState<string[]>([]);
+  // Every artwork kept for Live FX (the Character artworks are saved there first, so each shows once).
+  const [saved, setSaved] = useState<string[]>([]);
+  // Saved copy → the Character artwork it came from, so deleting one deletes both.
+  const [fromArtwork, setFromArtwork] = useState<Record<string, string>>({});
+  useEffect(() => {
+    if (!visible) return;
+    let alive = true;
+    void (async () => {
+      const map: Record<string, string> = {};
+      for (const art of artworks) {
+        const copy = await saveArt(art.uri).catch(() => null);
+        if (copy) map[copy] = art.uri;
+      }
+      const list = await listSavedArt().catch(() => [] as string[]);
+      if (!alive) return;
+      setFromArtwork(map);
+      setSaved(list.reverse());
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [visible, artworks]);
+  const pictures = [...picked.slice().reverse(), ...saved];
+  // Deletes a style picture: a Photos pick from this list, a saved one from Live FX (and Character).
+  async function deletePicture(uri: string) {
+    if (reference === uri) setReference(null);
+    if (picked.includes(uri)) return setPicked((list) => list.filter((u) => u !== uri));
+    setSaved((list) => list.filter((u) => u !== uri));
+    const artwork = fromArtwork[uri];
+    if (artwork) setArtworks((current) => current.filter((a) => a.uri !== artwork));
+    await removeArt(uri).catch(() => {});
+  }
+  const [reference, setReference] = useState<string | null>(null);
+  async function pickPhoto() {
+    const result = await ImagePicker.launchImageLibraryAsync({ mediaTypes: ['images'], quality: 0.9 });
+    if (result.canceled || !result.assets[0]) return;
+    const uri = result.assets[0].uri;
+    setPicked((list) => [...list, uri]);
+    setReference(uri);
+  }
+  // The microphone button: what is said is added after what was already typed.
+  const [listening, setListening] = useState(false);
+  const stopListening = useRef<(() => void) | null>(null);
+  const stopMic = () => {
+    stopListening.current?.();
+    stopListening.current = null;
+    setListening(false);
+  };
+  const toggleMic = () => {
+    if (stopListening.current) return stopMic();
+    const before = text.trim();
+    setError('');
+    setListening(true);
+    stopListening.current = startDictation(
+      (said) => setText(before ? `${before} ${said}` : said),
+      (state) => {
+        if (state === 'denied') {
+          setError('Allow the microphone and speech recognition in Settings to speak it.');
+          stopMic();
+        } else if (state === 'unavailable' || state.startsWith('error')) {
+          setError('Speech recognition is not available right now. Type it instead.');
+          stopMic();
+        }
+      },
+    );
+  };
+  const close = () => {
+    stopMic();
+    onClose();
+  };
+  useEffect(() => () => stopListening.current?.(), []);
 
   async function create() {
+    stopMic();
     setBusy(true);
     setError('');
     try {
-      const response = await fetch('/api/generate', {
+      const response = await fetch(`${API}/api/generate`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ prompt: text, kind }),
+        body: JSON.stringify({ prompt: text, kind: as, reference: reference ? await referenceData(reference) : undefined }),
       });
-      const result = (await response.json().catch(() => ({}))) as { uri?: string; error?: string };
+      const result = (await response.json().catch(() => ({}))) as { uri?: string; name?: string; error?: string };
       if (!response.ok || !result.uri) {
         setError(result.error ?? 'The image could not be made. Try again.');
         return;
       }
-      await onCreated(result.uri);
+      // A prop is kept for Live FX straight away, with its name ("red fireball") for voice.
+      if (as === 'props') await saveArt(result.uri, 'fx-props', result.name || undefined).catch(() => {});
+      await onCreated(result.uri, as);
       setText('');
+      setReference(null);
       onClose();
-    } catch {
-      setError('Could not reach the image service. Check your connection and try again.');
+    } catch (error) {
+      setError(
+        error instanceof Error && error.message.startsWith('That picture')
+          ? error.message
+          : 'Could not reach the image service. Check your connection and try again.',
+      );
     } finally {
       setBusy(false);
     }
   }
 
   const canCreate = text.trim().length > 0 && !busy;
+  const as: DescribeKind = kind === 'character' && /\bprops?\b/i.test(text) ? 'props' : kind;
 
   return (
-    <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
+    <Modal visible={visible} transparent animationType="slide" onRequestClose={close}>
       <KeyboardAvoidingView
         behavior={Platform.OS === 'ios' ? 'padding' : undefined}
         style={styles.backdrop}>
         <Pressable
           style={StyleSheet.absoluteFill}
-          onPress={busy ? undefined : onClose}
+          onPress={busy ? undefined : close}
           accessibilityRole="button"
           accessibilityLabel="Close"
         />
@@ -96,7 +205,7 @@ export function DescribeSheet({
               {copy.title}
             </ThemedText>
             <Pressable
-              onPress={onClose}
+              onPress={close}
               disabled={busy}
               hitSlop={8}
               accessibilityRole="button"
@@ -106,20 +215,75 @@ export function DescribeSheet({
             </Pressable>
           </View>
 
-          <TextInput
-            value={text}
-            onChangeText={setText}
-            placeholder={copy.placeholder}
-            placeholderTextColor={MUTED}
-            accessibilityLabel={copy.title}
-            multiline
-            autoFocus
-            editable={!busy}
-            style={styles.input}
-          />
+          <View>
+            <TextInput
+              value={text}
+              onChangeText={setText}
+              placeholder={copy.placeholder}
+              placeholderTextColor={MUTED}
+              accessibilityLabel={copy.title}
+              multiline
+              autoFocus={!canDictate}
+              editable={!busy}
+              style={[styles.input, canDictate && styles.inputWithMic]}
+            />
+            {canDictate && (
+              <Pressable
+                onPress={toggleMic}
+                disabled={busy}
+                accessibilityRole="button"
+                accessibilityLabel={listening ? 'Stop listening' : 'Say it'}
+                accessibilityState={{ selected: listening }}
+                style={[styles.mic, listening && styles.micOn]}>
+                <Icon name="mic" size={18} color={listening ? BOX : INK} />
+              </Pressable>
+            )}
+          </View>
           <ThemedText type="caption" style={styles.muted}>
-            Type it, or tap the microphone on the keyboard to say it.
+            {listening
+              ? 'Listening… say what to make, then tap the microphone again.'
+              : canDictate
+                ? 'Type it, or tap the microphone and say it.'
+                : 'Type it, or tap the microphone on the keyboard to say it.'}
           </ThemedText>
+          <ThemedText type="caption" style={styles.muted}>
+            {reference ? 'Drawn in the style of this picture (takes about 10 seconds)' : 'Optional: draw it in the style of a picture'}
+          </ThemedText>
+          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.refs}>
+            {pictures.map((uri, i) => {
+              const on = reference === uri;
+              return (
+                <View key={uri} style={styles.refSlot}>
+                  <Pressable
+                    onPress={() => setReference(on ? null : uri)}
+                    disabled={busy}
+                    accessibilityRole="button"
+                    accessibilityLabel={`Style picture ${i + 1}`}
+                    accessibilityState={{ selected: on }}
+                    style={[styles.ref, on && styles.refOn]}>
+                    <Image source={{ uri }} style={StyleSheet.absoluteFill} contentFit="cover" />
+                  </Pressable>
+                  <Pressable
+                    onPress={() => void deletePicture(uri)}
+                    disabled={busy}
+                    hitSlop={6}
+                    accessibilityRole="button"
+                    accessibilityLabel={`Delete style picture ${i + 1}`}
+                    style={styles.refDelete}>
+                    <Icon name="close" size={10} color="#FFFFFF" />
+                  </Pressable>
+                </View>
+              );
+            })}
+            <Pressable
+              onPress={pickPhoto}
+              disabled={busy}
+              accessibilityRole="button"
+              accessibilityLabel="Pick a style picture from Photos"
+              style={[styles.ref, styles.refAdd]}>
+              <Icon name="photo" size={18} color={INK} />
+            </Pressable>
+          </ScrollView>
           {error ? (
             <ThemedText type="caption" style={styles.error} accessibilityLiveRegion="polite">
               {error}
@@ -152,6 +316,38 @@ export function DescribeSheet({
 }
 
 const styles = StyleSheet.create({
+  refs: { gap: Spacing.two, paddingTop: 8, paddingRight: 8 },
+  refSlot: { position: 'relative' },
+  refDelete: {
+    position: 'absolute',
+    top: -7,
+    right: -7,
+    width: 22,
+    height: 22,
+    borderRadius: 11,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: '#FF3B30',
+    borderWidth: 2,
+    borderColor: '#1C1C1E',
+  },
+  ref: { width: 56, height: 56, borderRadius: 12, overflow: 'hidden', borderWidth: 2, borderColor: 'transparent' },
+  refOn: { borderColor: '#FFD60A', borderWidth: 3 },
+  refAdd: { alignItems: 'center', justifyContent: 'center', borderColor: INK, borderWidth: 1, borderStyle: 'dashed' },
+  inputWithMic: { paddingRight: 56 },
+  mic: {
+    position: 'absolute',
+    right: 8,
+    top: 8,
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: 1,
+    borderColor: INK,
+  },
+  micOn: { backgroundColor: INK },
   backdrop: {
     flex: 1,
     justifyContent: 'flex-end',

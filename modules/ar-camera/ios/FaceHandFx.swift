@@ -1,0 +1,679 @@
+import ARKit
+import RealityKit
+import UIKit
+import Vision
+
+// Selfie effects on the live front camera, all on the phone (no network):
+// - "mask": an AI-made fire mask (bundled artwork) wrapped onto ARKit's live face mesh, so it
+//   turns, tilts and moves with the face and the mouth and eyes stay open. Flames rise from the
+//   top of the head.
+// - "art": the user's own artwork (from the Character tab) worn the same way. If the art has a
+//   face, its eyes are found (Vision) and lined up with the real eyes; eye holes are cut so the
+//   person's eyes show through.
+// - "fireball": Apple's hand-pose model (Vision) finds the open hand; a fireball made of
+//   particles floats just above the palm, placed in 3D at the hand's real distance. Without a
+//   hand in view it floats beside the face.
+// - "prop": a prop picture (Jamie's Props tab, or picked in Live FX) held in the hand like the
+//   fireball, standing up from the palm and always facing the camera.
+// - "shirt": artwork (the user's, or the fire artwork) worn on the T-shirt. Placed from the face
+//   (Vision's body pose finds no shoulders in selfie framing): the chest is about 26 cm below the
+//   face and a little behind it; the art stays upright, faces the camera and follows the person.
+final class FaceHandFx {
+  private weak var arView: ARView?
+  private let showMask: Bool
+  private let showFire: Bool  // the fire mask's crown and head flames
+  private let showBall: Bool
+  private let holdingProp: Bool
+  private let hangProp: Bool
+  private let showShirt: Bool
+  private var uvRange = ""
+
+  // Face
+  private var faceRoot: AnchorEntity?
+  private var faceID: UUID?
+  private let maskModel = ModelEntity()
+  private let crown = ModelEntity()
+  private var maskMaterial: UnlitMaterial?
+  private var meta: MaskMeta?
+  private var triangles: [UInt32] = []
+
+  // Back camera: another person's face (Vision landmarks, see RearFace.swift).
+  private let rear: Bool
+  private var template: FaceTemplate?
+  private let rearRoot = AnchorEntity(world: .zero)
+  private let rearModel = ModelEntity()
+  private var rearPoints: [SIMD3<Float>]?
+  private var lastRearFace: TimeInterval = 0
+  private let faceRequest = VNDetectFaceLandmarksRequest()
+  // Used on the Vision queue only: the face found last time, and which search region is next.
+  private var lastRearBox: CGRect?
+  private var searchAttempt = 0
+  private var meshFace: MeshFace?
+  // Main thread: MediaPipe's mesh layout, once loaded (for building the mask).
+  private var meshTemplate: MeshTemplate?
+  private var rearKind = ""  // "mesh" (MediaPipe) or "outline" (Vision), for the stats
+  private var rearMs = 0.0
+  private var rearPasses = 0
+
+  // Shirt
+  private let shirtRoot = AnchorEntity(world: .zero)
+  private let shirtCard = ModelEntity()
+  private var shirtAspect: Float = 1  // height / width of the art
+  private var shirtPosition: SIMD3<Float>?
+  private var shirtOrientation = simd_quatf(angle: 0, axis: [0, 0, 1])
+  private var lastBodySeen: TimeInterval = 0
+  private(set) var bodies = 0
+
+  // Hand
+  private let ballRoot = AnchorEntity(world: .zero)
+  private let ball = Entity()
+  private var ballPosition: SIMD3<Float>?
+  private var lastHandSeen: TimeInterval = 0
+  private var lastPalm: CGPoint?
+  private var lastFaceSeen: TimeInterval = 0
+  private let visionQueue = DispatchQueue(label: "anima.hand-pose", qos: .userInteractive)
+  private let request: VNDetectHumanHandPoseRequest = {
+    let r = VNDetectHumanHandPoseRequest()
+    // Both hands: the raised one holds the fireball (not the one hanging by the side).
+    r.maximumHandCount = 2
+    return r
+  }()
+  private var busy = false
+  private var frameIndex = 0
+
+  // Counts since the last report: rendered frames, hand detections, frames with a face.
+  private(set) var frames = 0
+  private(set) var hands = 0
+  private(set) var faces = 0
+  private(set) var visionMs: Double = 0
+  // The "art" effect: "" (not used), "loading", "ready" or "failed: …".
+  private(set) var artStatus = ""
+  // How loading the held prop went (dev stats).
+  private(set) var propStatus = ""
+
+  private struct MaskMeta: Decodable {
+    let width: Float
+    let height: Float
+    let leftEye: [Float]  // image left (the face's right eye), normalized, origin top-left
+    let rightEye: [Float]
+  }
+
+  // shirtArt: the artwork worn on the T-shirt; empty = the fire artwork.
+  // rear: the back camera (world tracking); effects go on the person in front of it.
+  init(arView: ARView, effects: [String], art: String, shirtArt: String = "", prop: String = "", rear: Bool = false) {
+    self.arView = arView
+    self.rear = rear
+    let wearArt = effects.contains("art") && !art.isEmpty
+    showMask = wearArt || effects.contains("mask")
+    showFire = !wearArt && effects.contains("mask")
+    let holdProp = effects.contains("prop") && !prop.isEmpty
+    showBall = holdProp || effects.contains("fireball")
+    holdingProp = holdProp
+    // "…#hang": carried, not held up (a bag hangs below the hand, the arm down or up).
+    hangProp = holdProp && prop.hasSuffix("#hang")
+    showShirt = effects.contains("shirt")
+    if wearArt { loadArt(art) } else if showMask { loadMask() }
+    if rear, showMask || effects.contains("shirt") {
+      template = Self.asset("face-template", "json").flatMap(FaceTemplate.load)
+      // MediaPipe takes a moment to load: on the Vision queue, so the camera never waits.
+      if let model = Self.asset("face_landmarker", "task"), let layout = Self.asset("mesh-template", "json") {
+        visionQueue.async { [weak self] in
+          let mesh = MeshFace(model: model, template: layout)
+          self?.meshFace = mesh
+          DispatchQueue.main.async { self?.meshTemplate = mesh?.template }
+        }
+      }
+      rearModel.isEnabled = false
+      rearRoot.addChild(rearModel)
+      arView.scene.addAnchor(rearRoot)
+    }
+    if showShirt {
+      shirtCard.isEnabled = false
+      shirtRoot.addChild(shirtCard)
+      arView.scene.addAnchor(shirtRoot)
+      loadShirt(shirtArt)
+    }
+    if showBall {
+      if holdProp { loadProp(hangProp ? String(prop.dropLast(5)) : prop) } else { ball.addChild(Self.makeFireball()) }
+      ball.isEnabled = false
+      ballRoot.addChild(ball)
+      arView.scene.addAnchor(ballRoot)
+    }
+  }
+
+  func remove() {
+    rearRoot.removeFromParent()
+    shirtRoot.removeFromParent()
+    faceRoot?.removeFromParent()
+    ballRoot.removeFromParent()
+  }
+
+  func resetCounts() {
+    bodies = 0
+    frames = 0
+    hands = 0
+    faces = 0
+    visionMs = 0
+    rearMs = 0
+    rearPasses = 0
+  }
+
+  // MARK: - Mask
+
+  private static func asset(_ name: String, _ ext: String) -> URL? {
+    guard let bundleURL = Bundle.main.url(forResource: "ArCameraAssets", withExtension: "bundle") else { return nil }
+    return Bundle(url: bundleURL)?.url(forResource: name, withExtension: ext)
+  }
+
+  private func loadMask() {
+    guard
+      let metaURL = Self.asset("fire-mask", "json"),
+      let data = try? Data(contentsOf: metaURL),
+      let meta = try? JSONDecoder().decode(MaskMeta.self, from: data),
+      let texURL = Self.asset("fire-mask", "png"),
+      let texture = try? TextureResource.load(contentsOf: texURL)
+    else { return }
+    self.meta = meta
+    maskMaterial = Self.cutout(texture, alpha: "fire-mask-alpha")
+
+    // The flames above the forehead, beyond the face mesh: the top of the same artwork on a flat card.
+    if let topURL = Self.asset("fire-mask-top", "png"), let top = try? TextureResource.load(contentsOf: topURL) {
+      crown.model = ModelComponent(mesh: .generatePlane(width: 1, height: 1), materials: [Self.cutout(top, alpha: "fire-mask-top-alpha")])
+    }
+  }
+
+  // Artwork drawn with its see-through parts see-through: the opacity comes from a separate
+  // greyscale image (white = solid), since the colour texture's own alpha rendered as black.
+  private static func cutout(_ texture: TextureResource, alpha: String) -> UnlitMaterial {
+    var material = UnlitMaterial()
+    material.color = .init(tint: .white, texture: .init(texture))
+    if let url = asset(alpha, "png"), let opacity = try? TextureResource.load(contentsOf: url, withName: nil, options: .init(semantic: .scalar)) {
+      material.blending = .transparent(opacity: .init(scale: 1, texture: .init(opacity)))
+    } else {
+      material.blending = .transparent(opacity: 1.0)
+    }
+    return material
+  }
+
+  func update(face anchor: ARFaceAnchor) {
+    guard let arView else { return }
+    if anchor.isTracked { lastFaceSeen = CACurrentMediaTime() }
+    if showShirt { placeShirt(face: anchor) }
+    // Attach to the face ARKit is tracking now (after a reset the old face anchor is gone, and an
+    // entity attached to it would never show).
+    if faceRoot == nil || faceID != anchor.identifier {
+      faceRoot?.removeFromParent()
+      faceID = anchor.identifier
+      let root = AnchorEntity(anchor: anchor)
+      if showMask { root.addChild(maskModel) }
+      if showFire {
+        root.addChild(crown)
+        if #available(iOS 18.0, *) { root.addChild(Self.makeHeadFlames()) }
+      }
+      arView.scene.addAnchor(root)
+      faceRoot = root
+    }
+    guard showMask, let meta, let maskMaterial else { return }
+
+    // Line the artwork's eye holes up with the real eyes (face space, metres): one scale for both
+    // directions, so the artwork keeps its proportions.
+    let left = anchor.leftEyeTransform.columns.3   // the face's own left eye: +x
+    let right = anchor.rightEyeTransform.columns.3
+    let imageLeft = SIMD2<Float>(meta.leftEye[0], meta.leftEye[1])
+    let imageRight = SIMD2<Float>(meta.rightEye[0], meta.rightEye[1])
+    let uPerMetre = (imageRight.x - imageLeft.x) / max(0.01, left.x - right.x)
+    let vPerMetre = uPerMetre * meta.width / meta.height
+    let midX = (left.x + right.x) / 2, eyeY = (left.y + right.y) / 2
+    let midU = (imageLeft.x + imageRight.x) / 2, eyeV = (imageLeft.y + imageRight.y) / 2
+
+    let geometry = anchor.geometry
+    let positions = geometry.vertices
+    var uvs = [SIMD2<Float>]()
+    uvs.reserveCapacity(positions.count)
+    for p in positions {
+      let u = midU + (p.x - midX) * uPerMetre
+      let v = eyeV - (p.y - eyeY) * vPerMetre
+      uvs.append([u, 1 - v])  // RealityKit texture rows start at the bottom
+    }
+    if triangles.isEmpty { triangles = geometry.triangleIndices.map { UInt32($0) } }
+    if frames % 60 == 0 {
+      let us = uvs.map(\.x), vs = uvs.map(\.y)
+      uvRange = String(format: "u %.2f…%.2f v %.2f…%.2f", us.min() ?? 0, us.max() ?? 0, vs.min() ?? 0, vs.max() ?? 0)
+    }
+
+    var descriptor = MeshDescriptor(name: "fire-mask")
+    descriptor.positions = MeshBuffer(positions)
+    descriptor.textureCoordinates = MeshBuffer(uvs)
+    descriptor.primitives = .triangles(triangles)
+    if let mesh = try? MeshResource.generate(from: [descriptor]) {
+      maskModel.model = ModelComponent(mesh: mesh, materials: [maskMaterial])
+      maskModel.scale = [1.02, 1.02, 1.02]  // sit just on top of the skin
+    }
+
+    guard showFire else { return }
+    // The crown card covers the artwork's top 42%, centred on the face, a little behind the forehead.
+    let widthM = 1 / uPerMetre, heightM = 0.42 / vPerMetre
+    crown.scale = [widthM, heightM, 1]
+    crown.position = [midX + (0.5 - midU) / uPerMetre, eyeY + (eyeV - 0.21) / vPerMetre, 0.035]
+  }
+
+  // MARK: - The user's artwork as a mask
+
+  // The art can be a file:// URI (uploaded or saved), a data: URI (made with Describe) or a web link.
+  // It becomes two PNG files loaded exactly like the bundled fire mask (the path known to draw).
+  // Each load gets new file names: RealityKit caches textures by file.
+  private func loadArt(_ uri: String) {
+    artStatus = "loading"
+    // lift: a picture with a plain background (a made prop worn on the face) is cut out first.
+    Self.loadArtMaterial(uri, eyeHoles: true, lift: true) { [weak self] result in
+      guard let self else { return }
+      switch result {
+      case .failure(let why):
+        self.artStatus = "failed: " + why.message
+      case .success(let (art, material)):
+        self.meta = MaskMeta(width: Float(art.width), height: Float(art.height),
+                             leftEye: [Float(art.leftEye.x), Float(art.leftEye.y)],
+                             rightEye: [Float(art.rightEye.x), Float(art.rightEye.y)])
+        self.maskMaterial = material
+        self.artStatus = "ready (\(art.foundFace ? "eyes found" : "no face found, centred"), \(Int(art.solid * 100))% solid, \(art.width)x\(art.height))"
+      }
+    }
+  }
+
+  private struct LoadError: Error { let message: String }
+
+  // Reads the art, prepares it (off the main thread) and makes its material (on the main thread).
+  private static func loadArtMaterial(_ uri: String, eyeHoles: Bool, lift: Bool = false,
+                                      done: @escaping (Result<(ArtMask, UnlitMaterial), LoadError>) -> Void) {
+    let url = uri.hasPrefix("/") ? URL(fileURLWithPath: uri) : URL(string: uri)
+    DispatchQueue.global(qos: .userInitiated).async {
+      func fail(_ why: String) { DispatchQueue.main.async { done(.failure(LoadError(message: why))) } }
+      guard let url, let data = try? Data(contentsOf: url) else { return fail("could not read the image") }
+      guard let art = ArtMask.make(from: data, eyeHoles: eyeHoles, lift: lift) else { return fail("could not prepare the image") }
+      let id = UUID().uuidString
+      let dir = FileManager.default.temporaryDirectory
+      let colorURL = dir.appendingPathComponent("anima-art-\(id).png")
+      let opacityURL = dir.appendingPathComponent("anima-art-\(id)-alpha.png")
+      do {
+        try art.colorPNG.write(to: colorURL)
+        try art.opacityPNG.write(to: opacityURL)
+      } catch { return fail("could not save the image") }
+      DispatchQueue.main.async {
+        guard let color = try? TextureResource.load(contentsOf: colorURL),
+              let opacity = try? TextureResource.load(contentsOf: opacityURL, withName: nil, options: .init(semantic: .scalar))
+        else { return done(.failure(LoadError(message: "could not make textures"))) }
+        var material = UnlitMaterial()
+        material.color = .init(tint: .white, texture: .init(color))
+        material.blending = .transparent(opacity: .init(scale: 1, texture: .init(opacity)))
+        done(.success((art, material)))
+      }
+    }
+  }
+
+  // MARK: - Shirt
+
+  private func loadShirt(_ uri: String) {
+    if uri.isEmpty {
+      // The fire artwork, as bundled.
+      guard let url = Self.asset("fire-mask", "png"), let texture = try? TextureResource.load(contentsOf: url) else { return }
+      shirtAspect = 982.0 / 620.0
+      shirtCard.model = ModelComponent(mesh: .generatePlane(width: 1, height: 1), materials: [Self.cutout(texture, alpha: "fire-mask-alpha")])
+      return
+    }
+    Self.loadArtMaterial(uri, eyeHoles: false) { [weak self] result in
+      guard let self, case .success(let (art, material)) = result else { return }
+      self.shirtAspect = Float(art.height) / Float(art.width)
+      self.shirtCard.model = ModelComponent(mesh: .generatePlane(width: 1, height: 1), materials: [material])
+    }
+  }
+
+  // The chest from the face (world metres, gravity-aligned world).
+  private func placeShirt(face anchor: ARFaceAnchor) {
+    guard anchor.isTracked else { return }
+    placeShirt(faceAt: SIMD3<Float>(anchor.transform.columns.3.x, anchor.transform.columns.3.y, anchor.transform.columns.3.z))
+  }
+
+  private func placeShirt(faceAt face: SIMD3<Float>) {
+    guard let arView, shirtCard.model != nil else { return }
+    let camera = arView.cameraTransform.translation
+    let away = simd_normalize(face - camera)
+    let worldUp = SIMD3<Float>(0, 1, 0)
+    // Chest: below the face, a little further from the camera than the face.
+    let centre = face - worldUp * 0.26 + away * 0.05
+    // Upright, facing the camera.
+    let toCamera = simd_normalize(camera - centre)
+    let up = simd_normalize(worldUp - simd_dot(worldUp, toCamera) * toCamera)
+    let across = simd_cross(up, toCamera)
+    let orientation = simd_quatf(simd_float3x3(columns: (across, up, toCamera)))
+    if let old = shirtPosition, simd_distance(old, centre) < 0.3, shirtCard.isEnabled {
+      shirtPosition = old + (centre - old) * 0.4
+      shirtOrientation = simd_slerp(shirtOrientation, orientation, 0.4)
+    } else {
+      shirtPosition = centre
+      shirtOrientation = orientation
+    }
+    let width: Float = 0.2
+    shirtCard.position = shirtPosition!
+    shirtCard.orientation = shirtOrientation
+    shirtCard.scale = [width, width * shirtAspect, 1]
+    bodies += 1
+    lastBodySeen = CACurrentMediaTime()
+    shirtCard.isEnabled = true
+  }
+
+  // Flames licking up off the top of the head (RealityKit particles, iOS 18).
+  @available(iOS 18.0, *)
+  private static func makeHeadFlames() -> Entity {
+    let e = Entity()
+    var p = ParticleEmitterComponent()
+    p.emitterShape = .box
+    p.emitterShapeSize = [0.12, 0.01, 0.06]
+    p.birthLocation = .volume
+    p.speed = 0.02
+    p.mainEmitter.birthRate = 500
+    p.mainEmitter.lifeSpan = 0.55
+    p.mainEmitter.lifeSpanVariation = 0.2
+    p.mainEmitter.size = 0.016
+    p.mainEmitter.sizeVariation = 0.006
+    p.mainEmitter.sizeMultiplierAtEndOfLifespan = 0.15
+    p.mainEmitter.acceleration = [0, 0.25, 0]
+    p.mainEmitter.blendMode = .additive
+    p.mainEmitter.opacityCurve = .quickFadeInOut
+    p.mainEmitter.color = .evolving(
+      start: .single(UIColor(red: 1, green: 0.8, blue: 0.35, alpha: 1)),
+      end: .single(UIColor(red: 0.85, green: 0.12, blue: 0.02, alpha: 1)))
+    p.mainEmitter.noiseStrength = 0.04
+    p.mainEmitter.noiseScale = 2
+    e.components.set(p)
+    e.position = [0, 0.095, 0.02]
+    return e
+  }
+
+  // MARK: - Fireball
+
+  // The prop picture on a card in the palm, its long side about 14 cm: a roundish one (a fireball)
+  // centred on the palm, a long one (a sword) standing up from it.
+  private func loadProp(_ uri: String) {
+    propStatus = "loading"
+    Self.loadArtMaterial(uri, eyeHoles: false, lift: true) { [weak self] result in
+      guard let self else { return }
+      guard case .success(let (art, material)) = result else {
+        if case .failure(let why) = result { self.propStatus = "failed: " + why.message }
+        return
+      }
+      self.propStatus = "ready (\(Int(art.solid * 100))% solid, \(art.width)x\(art.height))"
+      let long: Float = 0.14, aspect = Float(art.height) / Float(art.width)
+      let width = aspect > 1 ? long / aspect : long, height = width * aspect
+      let roundish = aspect > 0.7 && aspect < 1.45
+      let card = ModelEntity(mesh: .generatePlane(width: width, height: height), materials: [material])
+      // Hanging: its top edge at the hand. Held: a round one in the palm, a long one standing up from it.
+      card.position = [0, self.hangProp ? -height / 2 + 0.01 : (roundish ? 0 : height / 2 - 0.02), 0]
+      self.ball.addChild(card)
+    }
+  }
+
+  // Turns the held thing to face the camera, upright (a flat card is only drawn from the front).
+  private func faceCamera() {
+    guard let arView, let at = ballPosition else { return }
+    let toCamera = simd_normalize(arView.cameraTransform.translation - at)
+    let worldUp = SIMD3<Float>(0, 1, 0)
+    let up = simd_normalize(worldUp - simd_dot(worldUp, toCamera) * toCamera)
+    ball.orientation = simd_quatf(simd_float3x3(columns: (simd_cross(up, toCamera), up, toCamera)))
+  }
+
+  private static func makeFireball() -> Entity {
+    let holder = Entity()
+    var core = UnlitMaterial(color: UIColor(red: 1, green: 0.78, blue: 0.3, alpha: 1))
+    core.blending = .transparent(opacity: 0.9)
+    holder.addChild(ModelEntity(mesh: .generateSphere(radius: 0.018), materials: [core]))
+    if #available(iOS 18.0, *) {
+      var p = ParticleEmitterComponent()
+      p.emitterShape = .sphere
+      p.emitterShapeSize = [0.022, 0.022, 0.022]
+      p.birthLocation = .volume
+      p.speed = 0.03
+      p.speedVariation = 0.02
+      p.mainEmitter.birthRate = 1400
+      p.mainEmitter.lifeSpan = 0.38
+      p.mainEmitter.lifeSpanVariation = 0.12
+      p.mainEmitter.size = 0.02
+      p.mainEmitter.sizeVariation = 0.008
+      p.mainEmitter.sizeMultiplierAtEndOfLifespan = 0.2
+      p.mainEmitter.acceleration = [0, 0.35, 0]
+      p.mainEmitter.blendMode = .additive
+      p.mainEmitter.opacityCurve = .quickFadeInOut
+      p.mainEmitter.color = .evolving(
+        start: .single(UIColor(red: 1, green: 0.92, blue: 0.6, alpha: 1)),
+        end: .single(UIColor(red: 0.9, green: 0.2, blue: 0.03, alpha: 1)))
+      p.mainEmitter.noiseStrength = 0.05
+      p.mainEmitter.noiseScale = 3
+      holder.components.set(p)
+    }
+    return holder
+  }
+
+  // Called for every camera frame. Hand detection runs on every other frame, off the main thread,
+  // and is skipped while the previous one is still working, so the picture never waits for it.
+  func update(frame: ARFrame) {
+    frameIndex += 1
+    if frame.anchors.contains(where: { $0 is ARFaceAnchor }) { faces += 1 }
+    let wantFace = rear && template != nil
+    guard showBall || wantFace, !busy, frameIndex % 2 == 0, let arView else { return }
+    busy = true
+    let buffer = frame.capturedImage
+    let fx = Float(frame.camera.intrinsics[0][0])
+    let image = frame.camera.imageResolution
+    let viewSize = arView.bounds.size
+    let orientation = arView.window?.windowScene?.interfaceOrientation ?? .portrait
+    let display = frame.displayTransform(for: orientation, viewportSize: viewSize)
+    let request = self.request
+    let faceRequest = self.faceRequest, template = self.template, wantHand = showBall, hang = hangProp
+    // The hand that had it last (screen points): it stays in that hand while that hand is seen.
+    let lastPalm = CACurrentMediaTime() - lastHandSeen < 0.5 ? self.lastPalm : nil
+
+    visionQueue.async { [weak self] in
+      let t0 = CACurrentMediaTime()
+      if wantHand { try? VNImageRequestHandler(cvPixelBuffer: buffer, orientation: .up).perform([request]) }
+      // Back camera: the person's face. Vision needs the picture upright for faces.
+      var rearFace: (view: [CGPoint], depths: [Float], mesh: Bool)?
+      if wantFace, let template {
+        let upright = RearFace.orientation(display)
+        let handler = VNImageRequestHandler(cvPixelBuffer: buffer, orientation: upright)
+        let found = RearFace.find(last: self?.lastRearBox, attempt: self?.searchAttempt ?? 0) { region in
+          faceRequest.regionOfInterest = region
+          try? handler.perform([faceRequest])
+          return faceRequest.results ?? []
+        }
+        self?.lastRearBox = found?.boundingBox
+        if found == nil { self?.searchAttempt += 1 }
+        func toScreen(_ pts: [CGPoint]) -> [CGPoint] {
+          pts.map { p in
+            let n = CGPoint(x: p.x / image.width, y: p.y / image.height).applying(display)
+            return CGPoint(x: n.x * viewSize.width, y: n.y * viewSize.height)
+          }
+        }
+        // Best: MediaPipe's 3D mesh. Eyes are about 6.3 cm apart: that gives the distance.
+        if let face = found, let mesh = self?.meshFace,
+           let fit = mesh.points(buffer: buffer, orientation: upright, box: face.boundingBox, bufferSize: image) {
+          let depth = min(3, max(0.2, fx * 0.063 / Float(MeshFace.eyeGap(fit.points))))
+          // MediaPipe's depth is in the same pixels as x: to metres at this distance.
+          rearFace = (toScreen(fit.points), fit.z.map { depth + Float($0) * depth / fx }, true)
+        } else if let face = found,
+           let pts = RearFace.points(face, template: template, orientation: upright, bufferSize: image) {
+          // A face side-on to the camera (MediaPipe can't find those): Vision's outline points.
+          let depth = min(3, max(0.2, fx * 0.063 / Float(RearFace.eyeGap(pts, template: template))))
+          let depths = template.canonical.map { c -> Float in
+            // A face is rounded: the middle (nose) is nearer the camera than the outline.
+            let r2 = (c[0] * c[0] + (c[1] - 0.6) * (c[1] - 0.6)) / (1.4 * 1.4)
+            return depth - 0.03 * max(0, 1 - r2)
+          }
+          rearFace = (toScreen(pts), depths, false)
+        }
+      }
+      // Vision: normalized, origin bottom-left. ARKit display transform: origin top-left.
+      func toView(_ p: CGPoint) -> CGPoint {
+        let n = CGPoint(x: p.x, y: 1 - p.y).applying(display)
+        return CGPoint(x: n.x * viewSize.width, y: n.y * viewSize.height)
+      }
+      var found: (palm: CGPoint, up: CGPoint, depth: Float)?
+      var near: (palm: CGPoint, up: CGPoint, depth: Float, distance: CGFloat)?
+      for hand in wantHand ? (request.results ?? []) : [] {
+        guard let points = try? hand.recognizedPoints(.all),
+              let wrist = points[.wrist], let middle = points[.middleMCP],
+              wrist.confidence > 0.3, middle.confidence > 0.3 else { continue }
+        let palmJoints = [VNHumanHandPoseObservation.JointName.wrist, .indexMCP, .middleMCP, .ringMCP, .littleMCP]
+          .compactMap { points[$0] }.filter { $0.confidence > 0.3 }
+        if palmJoints.count >= 4 {
+          let cx = palmJoints.map(\.location.x).reduce(0, +) / CGFloat(palmJoints.count)
+          let cy = palmJoints.map(\.location.y).reduce(0, +) / CGFloat(palmJoints.count)
+          let palm = toView(CGPoint(x: cx, y: cy))
+          let wristView = toView(wrist.location), middleView = toView(middle.location)
+          // "Up" from the palm: from the wrist toward the knuckles, so the ball sits over the palm
+          // whichever way the hand is turned.
+          let up = CGPoint(x: middleView.x - wristView.x, y: middleView.y - wristView.y)
+          // Distance from the camera: a palm (wrist to middle knuckle) is about 8.5 cm long.
+          let lengthPx = hypot((wrist.location.x - middle.location.x) * image.width,
+                               (wrist.location.y - middle.location.y) * image.height)
+          let depth = min(1.2, max(0.15, fx * 0.085 / Float(max(lengthPx, 1))))
+          // A hand with its fingers pointing down is hanging by the side, not holding anything.
+          let length = max(hypot(up.x, up.y), 1)
+          let pointingDown = up.y / length >= 0.5
+          if let lastPalm {
+            let d = hypot(palm.x - lastPalm.x, palm.y - lastPalm.y)
+            if d < viewSize.width * 0.25, near == nil || d < near!.distance { near = (palm, up, depth, d) }
+          }
+          // A carried bag hangs from a lowered hand (preferred); anything else needs a raised one.
+          if hang {
+            let foundDown = found.map { $0.up.y / max(hypot($0.up.x, $0.up.y), 1) >= 0.5 } ?? false
+            if found == nil || (pointingDown && !foundDown) { found = (palm, up, depth) }
+            continue
+          }
+          guard !pointingDown else { continue }
+          // Of two raised hands, the higher one on screen.
+          if found == nil || palm.y < found!.palm.y { found = (palm, up, depth) }
+        }
+      }
+      if let near, hang || near.up.y / max(hypot(near.up.x, near.up.y), 1) < 0.5 { found = (near.palm, near.up, near.depth) }
+      let ms = (CACurrentMediaTime() - t0) * 1000
+      DispatchQueue.main.async {
+        guard let self else { return }
+        self.busy = false
+        self.visionMs += ms
+        if wantFace { self.rearMs += ms; self.rearPasses += 1 }
+        if let found { self.hands += 1; self.lastPalm = found.palm; self.place(found.palm, found.up, found.depth) }
+        if let rearFace { self.faces += 1; self.placeRearFace(rearFace.view, depths: rearFace.depths, mesh: rearFace.mesh) }
+      }
+    }
+  }
+
+  // The person's face points (on screen) and distance -> a mesh wearing the mask, in the world.
+  private func placeRearFace(_ view: [CGPoint], depths: [Float], mesh: Bool) {
+    guard let arView else { return }
+    let canonical: [[Float]], triangles: [[UInt32]]
+    if mesh, let meshTemplate {
+      canonical = meshTemplate.canonical; triangles = meshTemplate.triangles
+    } else if !mesh, let template {
+      canonical = template.canonical; triangles = template.triangles
+    } else { return }
+    guard view.count == canonical.count, depths.count == view.count else { return }
+    var world: [SIMD3<Float>] = []
+    world.reserveCapacity(view.count)
+    for (p, d) in zip(view, depths) {
+      guard let ray = arView.ray(through: p) else { return }
+      world.append(ray.origin + simd_normalize(ray.direction) * d)
+    }
+    // Steadier: blend with the last frame (unless the face jumped or the kind of mesh changed).
+    if let old = rearPoints, old.count == world.count, simd_distance(old[0], world[0]) < 0.2 {
+      world = zip(old, world).map { $0 + ($1 - $0) * 0.6 }
+    }
+    rearPoints = world
+    rearKind = mesh ? "mesh" : "outline"
+    lastRearFace = CACurrentMediaTime()
+    if showShirt { placeShirt(faceAt: world.reduce(.zero, +) / Float(world.count)) }
+
+    guard showMask, let meta, let maskMaterial else { return }
+    let gapU = meta.rightEye[0] - meta.leftEye[0]
+    let midU = (meta.leftEye[0] + meta.rightEye[0]) / 2, eyeV = (meta.leftEye[1] + meta.rightEye[1]) / 2
+    let uvs = canonical.map { c -> SIMD2<Float> in
+      let u = midU + c[0] * gapU, v = eyeV + c[1] * gapU * meta.width / meta.height
+      return [u, 1 - v]
+    }
+    var tris: [UInt32] = []
+    tris.reserveCapacity(triangles.count * 6)
+    for t in triangles {
+      let a = view[Int(t[0])], b = view[Int(t[1])], c = view[Int(t[2])]
+      // The 3D mesh: leave out the far side of a turned face (triangles facing away on screen).
+      if mesh, (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y) >= 0 { continue }
+      // Both windings, so it shows whichever way RealityKit thinks it faces.
+      tris += [t[0], t[1], t[2], t[0], t[2], t[1]]
+    }
+    var descriptor = MeshDescriptor(name: "rear-face")
+    descriptor.positions = MeshBuffer(world)
+    descriptor.textureCoordinates = MeshBuffer(uvs)
+    descriptor.primitives = .triangles(tris)
+    if let mesh = try? MeshResource.generate(from: [descriptor]) {
+      rearModel.model = ModelComponent(mesh: mesh, materials: [maskMaterial])
+      rearModel.isEnabled = true
+    }
+  }
+
+  private func place(_ palm: CGPoint, _ up: CGPoint, _ depth: Float) {
+    guard let arView else { return }
+    // The fireball: half a palm-length from the palm centre toward the fingers, a little in front of
+    // the hand. A prop picture: in the palm itself.
+    let reach: CGFloat = hangProp ? 0.2 : (holdingProp ? 0.12 : 0.55)
+    let target = CGPoint(x: palm.x + up.x * reach, y: palm.y + up.y * reach)
+    guard let ray = arView.ray(through: target) else { return }
+    let dir = simd_normalize(ray.direction)
+    let p = ray.origin + dir * (depth - 0.03)
+    if let old = ballPosition, simd_distance(old, p) < 0.25 {
+      ballPosition = old + (p - old) * (hangProp ? 0.35 : 0.55)
+    } else {
+      ballPosition = p
+    }
+    ball.position = ballPosition!
+    let scale = max(0.6, min(1.6, depth / 0.4))  // keep it about palm-sized as the hand moves away
+    ball.scale = [scale, scale, scale]
+    faceCamera()
+    lastHandSeen = CACurrentMediaTime()
+    ball.isEnabled = true
+  }
+
+  // Every rendered frame: without a hand in view, the fireball floats beside the face (bobbing a
+  // little) until a hand comes up again; with no face either, it hides.
+  // What the face mask is doing, for the dev stats.
+  var maskState: String {
+    if rear {
+      let ms = rearPasses > 0 ? Int(rearMs / Double(rearPasses)) : 0
+      return "back: \(rearKind.isEmpty ? "no face yet" : rearKind), mediapipe \(meshTemplate == nil ? "not loaded" : "ready"), \(ms) ms per look"
+    }
+    let anchored = faceRoot?.isAnchored ?? false
+    return "root \(faceRoot == nil ? "none" : (anchored ? "anchored" : "not anchored")), model \(maskModel.model == nil ? "none" : "set"), parent \(maskModel.parent == nil ? "none" : "yes"), \(uvRange)"
+  }
+
+  func tick() {
+    frames += 1
+    if rear, rearModel.isEnabled, CACurrentMediaTime() - lastRearFace > 0.4 { rearModel.isEnabled = false }
+    if showShirt, shirtCard.isEnabled, CACurrentMediaTime() - lastBodySeen > 0.6 { shirtCard.isEnabled = false }
+    guard showBall else { return }
+    let now = CACurrentMediaTime()
+    guard now - lastHandSeen > 0.35 else { return }
+    // A prop picture is only ever in the hand: it goes away with the hand (the fireball waits by the face).
+    guard !holdingProp, let root = faceRoot, now - lastFaceSeen < 0.5 else {
+      ball.isEnabled = false
+      return
+    }
+    // The face's right side, at cheek height, a little in front (appears to the right on screen).
+    let bob = Float(sin(now * 3)) * 0.008
+    let target = root.convert(position: [-0.14, -0.02 + bob, 0.05], to: nil)
+    if ball.isEnabled, let old = ballPosition, simd_distance(old, target) < 0.4 {
+      ballPosition = old + (target - old) * 0.2
+    } else {
+      ballPosition = target
+    }
+    ball.position = ballPosition!
+    ball.scale = [0.85, 0.85, 0.85]
+    faceCamera()
+    ball.isEnabled = true
+  }
+}

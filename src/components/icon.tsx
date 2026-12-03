@@ -38,6 +38,11 @@ const ICONS = {
   crop: ['crop', 'crop'],
   transition: ['rectangle.on.rectangle', 'animation'],
   cube: ['cube', 'view_in_ar'],
+  ar: ['arkit', 'view_in_ar'],
+  slow: ['tortoise', 'slow_motion_video'],
+  flame: ['flame', 'local_fire_department'],
+  mic: ['mic.fill', 'mic'],
+  micOff: ['mic.slash', 'mic_off'],
 } as const;
 
 export type IconName = keyof typeof ICONS;
