@@ -33,6 +33,10 @@ const ICONS = {
   down: ['chevron.down', 'expand_more'],
   note: ['text.bubble', 'chat_bubble_outline'],
   ar: ['arkit', 'view_in_ar'],
+  slow: ['tortoise', 'slow_motion_video'],
+  flame: ['flame', 'local_fire_department'],
+  mic: ['mic.fill', 'mic'],
+  micOff: ['mic.slash', 'mic_off'],
 } as const;
 
 export type IconName = keyof typeof ICONS;

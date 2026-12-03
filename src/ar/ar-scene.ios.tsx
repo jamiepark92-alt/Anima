@@ -10,7 +10,7 @@ import {
 
 export type ArSceneStatus = { supported: boolean; tracking: TrackingState; placed: number };
 
-export function useArScene() {
+export function useArScene(model: string) {
   const ref = useRef<ArCameraViewRef>(null);
   const [tracking, setTracking] = useState<TrackingState>('limited');
   const [placed, setPlaced] = useState(0);
@@ -19,11 +19,23 @@ export function useArScene() {
   const scene = (
     <ArCameraView
       ref={ref}
+      model={model}
       style={StyleSheet.absoluteFill}
       onPlaced={(event) => setPlaced(event.nativeEvent.count)}
       onTrackingChange={(event) => setTracking(event.nativeEvent.state)}
     />
   );
 
-  return { scene, status, clear: () => ref.current?.clear() };
+  return {
+    scene,
+    status,
+    clear: () => ref.current?.clear(),
+    startRecording: async () => ref.current?.startRecording(),
+    // Resolves with the file:// URI of the take.
+    stopRecording: async () => {
+      const uri = await ref.current?.stopRecording();
+      if (!uri) throw new Error('Nothing was recorded.');
+      return uri;
+    },
+  };
 }

@@ -6,14 +6,72 @@ export type TrackingState = 'normal' | 'limited' | 'unavailable';
 
 export type ArCameraViewRef = {
   clear: () => Promise<void>;
+  startRecording: () => Promise<void>;
+  // Resolves with the file:// URL of the finished .mp4 (camera plus 3D objects, no buttons).
+  stopRecording: () => Promise<string>;
 };
 
 export type ArCameraViewProps = ViewProps & {
   ref?: Ref<ArCameraViewRef>;
+  // What a tap places: 'plane', or the name of a model file in the module's assets.
+  model?: string;
   onPlaced?: (event: { nativeEvent: { count: number } }) => void;
   onTrackingChange?: (event: { nativeEvent: { state: TrackingState } }) => void;
+  // Selfie effects on the front camera: 'mask' (fire mask on the face), 'fireball' (in the hand).
+  // Leave empty for the world AR camera.
+  effects?: FxEffect[];
+  // The artwork (file:// URI) the 'art' effect wears on the face.
+  art?: string;
+  // The artwork the 'shirt' effect wears on the T-shirt; empty = the fire artwork.
+  shirtArt?: string;
+  // The prop picture the 'prop' effect holds in the hand.
+  prop?: string;
+  // Which camera the effects use: 'front' (selfie) or 'back' (on the person in front of the phone).
+  camera?: 'front' | 'back';
+  // Every 2 s while effects are on.
+  onFxStats?: (event: { nativeEvent: FxStats }) => void;
+  // Voice commands: listen on the microphone (on-device speech recognition).
+  listening?: boolean;
+  // The running transcript; `segment` goes up each time recognition restarts (new transcript).
+  onSpeech?: (event: { nativeEvent: { text: string; segment: number } }) => void;
+  // 'listening' | 'listening-online' | 'denied' | 'unavailable' | 'off' | 'error: …'
+  onSpeechState?: (event: { nativeEvent: { state: string } }) => void;
+};
+
+export type FxEffect = 'mask' | 'fireball' | 'art' | 'shirt' | 'suit' | 'prop';
+export type FxStats = {
+  fps: number;
+  handsPerSecond: number;
+  faceFrames: number;
+  visionMs: number;
+  seconds: number;
+  // The 'art' effect: '' (not used), 'loading', 'ready …' or 'failed: …'.
+  art: string;
+  prop?: string;
+  bodiesPerSecond?: number;
+  // Dev: what the face mask entity is doing.
+  maskState?: string;
+  // The art suit: artwork loaded, person found, time per look.
+  suit?: string;
+  // Why the last recording failed, if it did.
+  recorder?: string;
+  // The camera the AR session is running: 'front', 'back' or 'world'.
+  camera?: string;
 };
 
 // iOS only. Import this file from `.ios.tsx` code so other platforms never load it.
-export const ArCameraModule = requireNativeModule<{ isSupported(): boolean }>('ArCamera');
+export const ArCameraModule = requireNativeModule<{
+  isSupported(): boolean;
+  // Face tracking (TrueDepth front camera).
+  isFaceSupported(): boolean;
+  // Writes a copy of the video played at `rate` (0.5 = half speed); resolves with its file:// URL.
+  slowMotion(uri: string, rate: number): Promise<string>;
+  // Dictation (on-device speech recognition) for text fields; results come as onDictation events.
+  startDictation(): void;
+  stopDictation(): void;
+  addListener(
+    event: 'onDictation',
+    listener: (event: { text?: string; segment?: number; state?: string }) => void,
+  ): { remove(): void };
+}>('ArCamera');
 export const ArCameraView = requireNativeView<ArCameraViewProps>('ArCamera');

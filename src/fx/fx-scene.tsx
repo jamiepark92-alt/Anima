@@ -1,0 +1,22 @@
+import type { FxEffect, FxStats } from '../../modules/ar-camera';
+
+// Live FX uses ARKit face tracking, so it only exists on iPhone.
+export function useFxScene(
+  _effects: FxEffect[],
+  _onStats?: (stats: FxStats) => void,
+  _voice?: { listening: boolean; onText: (text: string, segment: number) => void; onState: (state: string) => void },
+  _art?: string,
+  _shirtArt?: string,
+  _prop?: string,
+  _camera?: 'front' | 'back',
+) {
+  return {
+    scene: null,
+    supported: false,
+    stats: null as FxStats | null,
+    startRecording: async () => {},
+    stopRecording: async (): Promise<string> => {
+      throw new Error('Live FX needs an iPhone.');
+    },
+  };
+}

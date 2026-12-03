@@ -10,11 +10,15 @@ Pod::Spec.new do |s|
   s.static_framework = true
 
   s.dependency 'ExpoModulesCore'
-  s.frameworks = 'ARKit', 'RealityKit'
+  # Google MediaPipe face landmarks (3D) for faces seen by the back camera.
+  s.dependency 'MediaPipeTasksVision', '1.0.1'
+  s.frameworks = 'ARKit', 'RealityKit', 'AVFoundation', 'MetalPerformanceShaders', 'Vision', 'Speech'
 
   s.pod_target_xcconfig = {
     'DEFINES_MODULE' => 'YES',
   }
 
   s.source_files = '**/*.{h,m,mm,swift}'
+  # Test 3D models (AI-generated, not committed; see .gitignore).
+  s.resource_bundles = { 'ArCameraAssets' => ['assets/*.{usdz,png,json,task}'] }
 end

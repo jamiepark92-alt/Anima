@@ -396,6 +396,16 @@ export default function CameraScreen() {
               <Icon name="ar" color={ON_DARK} />
             </Pressable>
           )}
+          {Platform.OS === 'ios' && !recording && (
+            <Pressable
+              onPress={() => router.push('/fx')}
+              accessibilityRole="button"
+              accessibilityLabel="Live FX"
+              accessibilityHint="Opens the selfie camera with a fire mask and a fireball in your hand"
+              style={[styles.round, styles.fxToggle]}>
+              <Icon name="flame" color={ON_DARK} />
+            </Pressable>
+          )}
           <View style={[styles.timer, recording && styles.timerRecording]}>
             <ThemedText type="timecode" style={styles.onDark} accessibilityLiveRegion="none">
               {formatTime(Math.max(0, Math.ceil(MAX_SECONDS - elapsed))).slice(3)}
@@ -663,6 +673,11 @@ const styles = StyleSheet.create({
   arToggle: {
     position: 'absolute',
     left: 48 + Spacing.two,
+    top: 0,
+  },
+  fxToggle: {
+    position: 'absolute',
+    left: 2 * (48 + Spacing.two),
     top: 0,
   },
   torch: {
