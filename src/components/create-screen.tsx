@@ -490,7 +490,7 @@ export default function CreateScreen() {
                 // "…give me it as a prop": goes to Props, shown there.
                 if (as === 'props') {
                   setProps((existing) => [...existing, uri]);
-                  setSection('props');
+                  setStatus('Added to your props.');
                   return;
                 }
                 return addDescribedArtwork(uri);
