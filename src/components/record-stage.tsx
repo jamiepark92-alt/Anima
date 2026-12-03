@@ -4,7 +4,7 @@ import { Platform, Pressable, StyleSheet, View } from 'react-native';
 
 import { LiveRig } from '@/components/live-rig';
 import { ThemedText } from '@/components/themed-text';
-import { INK, WirePill } from '@/components/wire';
+import { INK } from '@/components/wire';
 import { Spacing } from '@/constants/theme';
 import { useLivePose } from '@/rig/live-pose';
 import { PoseBridge } from '@/rig/pose-bridge';
@@ -59,6 +59,13 @@ export function RecordStage({
     return () => clearInterval(timer);
   }, [recording]);
 
+  // Ask for the camera as soon as the stage is showing, like the Camera tab does.
+  const shouldAsk =
+    active && cameraPermission?.status === 'undetermined' && cameraPermission.canAskAgain;
+  useEffect(() => {
+    if (shouldAsk) requestCamera();
+  }, [shouldAsk, requestCamera]);
+
   // Leaving the screen ends a recording rather than leaving the camera running.
   useEffect(() => {
     if (!active && recording) camera.current?.stopRecording();
@@ -89,7 +96,9 @@ export function RecordStage({
         setCameraMode('video');
         await switched;
       }
-      const video = await camera.current?.recordAsync({ maxDuration: TRACK_MAX_SECONDS });
+      const video = await camera.current?.recordAsync({
+        maxDuration: TRACK_MAX_SECONDS,
+      });
       if (video) onRecorded(video.uri);
     } catch {
       onStatus('That clip did not record. Try again.');
@@ -126,30 +135,35 @@ export function RecordStage({
         />
       ) : (
         <View style={styles.center}>
-          <WirePill icon="camera" onPress={requestCamera}>
-            Turn on camera
-          </WirePill>
+          {cameraPermission && !cameraPermission.canAskAgain && (
+            <ThemedText type="caption" style={styles.hint}>
+              Allow camera access in Settings to see yourself here.
+            </ThemedText>
+          )}
         </View>
       )}
 
       {art && live && <LiveRig art={art} live={live} stage={stage} mirrored />}
       {art && active && CAN_RECORD && <PoseBridge />}
 
-      <View
-        style={[styles.top, fullBleed && { top: fullBleed.top + Spacing.two }]}
-        pointerEvents="none">
-        <ThemedText type="caption" style={styles.hint}>
-          {recording
-            ? `Recording ${formatTime(elapsed).slice(3)} of 0:${TRACK_MAX_SECONDS}`
-            : !art
-              ? 'Add artwork below and it will wrap around you live.'
-              : !live
-                ? 'Step back so your whole body is in view.'
-                : CAN_RECORD
-                  ? 'Your artwork follows you. Record when you’re ready.'
-                  : 'Your artwork follows you. Recording works in the iPhone app.'}
-        </ThemedText>
-      </View>
+      {/* With the camera off, the empty-state hint sits in the middle instead. */}
+      {(granted || art || recording) && (
+        <View
+          style={[styles.top, fullBleed && { top: fullBleed.top + Spacing.two }]}
+          pointerEvents="none">
+          <ThemedText type="caption" style={styles.hint}>
+            {recording
+              ? `Recording ${formatTime(elapsed).slice(3)} of 0:${TRACK_MAX_SECONDS}`
+              : !art
+                ? 'Add artwork and it will wrap around you live.'
+                : !live
+                  ? 'Step back so your whole body is in view.'
+                  : CAN_RECORD
+                    ? 'Your artwork follows you. Record when you’re ready.'
+                    : 'Your artwork follows you. Recording works in the iPhone app.'}
+          </ThemedText>
+        </View>
+      )}
 
       {granted && CAN_RECORD && (
         <Pressable
@@ -178,14 +192,15 @@ const styles = StyleSheet.create({
     overflow: 'hidden',
     backgroundColor: '#111111',
   },
+  // Clear, so the screen's own backdrop shows until the camera is on.
   fullBleed: {
     ...StyleSheet.absoluteFill,
-    backgroundColor: '#000000',
   },
   center: {
     ...StyleSheet.absoluteFill,
     alignItems: 'center',
     justifyContent: 'center',
+    gap: Spacing.three,
   },
   top: {
     position: 'absolute',

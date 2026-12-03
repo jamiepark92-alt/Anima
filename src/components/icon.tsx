@@ -37,6 +37,7 @@ const ICONS = {
   look: ['camera.filters', 'filter_vintage'],
   crop: ['crop', 'crop'],
   transition: ['rectangle.on.rectangle', 'animation'],
+  cube: ['cube', 'view_in_ar'],
 } as const;
 
 export type IconName = keyof typeof ICONS;

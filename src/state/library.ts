@@ -16,7 +16,12 @@ import { fromBase64, toBase64, type Library } from '@/state/library-shared';
 const DIR = `${documentDirectory ?? ''}artwork-library/`;
 const MANIFEST = `${DIR}library.json`;
 
-type Manifest = { artworks: { uri: string; sample: string }[]; props: string[]; sets: string[] };
+type Manifest = {
+  artworks: { uri: string; sample: string }[];
+  props: string[];
+  sets: string[];
+  splats?: { prop: string; splat: string }[];
+};
 
 async function ensureDir() {
   const info = await getInfoAsync(DIR);
@@ -32,10 +37,14 @@ function fileName(uri: string) {
 export async function keepImage(uri: string): Promise<string> {
   if (uri.startsWith(DIR)) return uri;
   await ensureDir();
-  const data = uri.match(/^data:image\/(\w+);base64,(.*)$/);
-  const target = `${DIR}${Date.now()}-${Math.random().toString(36).slice(2, 8)}.${
-    data ? data[1].replace('jpeg', 'jpg') : uri.split('.').pop()?.split('?')[0] || 'jpg'
-  }`;
+  // Images, and splats (sent as octet-stream data URIs).
+  const data = uri.match(/^data:[\w.+-]+\/([\w.+-]+);base64,(.*)$/);
+  const extension = data
+    ? data[1] === 'octet-stream'
+      ? 'splat'
+      : data[1].replace('jpeg', 'jpg')
+    : uri.split('.').pop()?.split('?')[0] || 'jpg';
+  const target = `${DIR}${Date.now()}-${Math.random().toString(36).slice(2, 8)}.${extension}`;
   if (data) await writeAsStringAsync(target, data[2], { encoding: 'base64' });
   else await copyAsync({ from: uri, to: target });
   return target;
@@ -50,6 +59,7 @@ export async function loadLibrary(): Promise<Library | null> {
     artworks: saved.artworks.map((a) => ({ uri: at(a.uri), sample: fromBase64(a.sample) })),
     props: saved.props.map(at),
     sets: saved.sets.map(at),
+    splats: (saved.splats ?? []).map((s) => ({ prop: at(s.prop), splat: at(s.splat) })),
   };
 }
 
@@ -59,6 +69,7 @@ export async function saveLibrary(library: Library) {
     artworks: library.artworks.map((a) => ({ uri: fileName(a.uri), sample: toBase64(a.sample) })),
     props: library.props.map(fileName),
     sets: library.sets.map(fileName),
+    splats: library.splats.map((s) => ({ prop: fileName(s.prop), splat: fileName(s.splat) })),
   };
   await writeAsStringAsync(MANIFEST, JSON.stringify(manifest));
 
@@ -68,6 +79,7 @@ export async function saveLibrary(library: Library) {
     ...manifest.artworks.map((a) => a.uri),
     ...manifest.props,
     ...manifest.sets,
+    ...(manifest.splats ?? []).map((s) => s.splat),
   ]);
   for (const name of await readDirectoryAsync(DIR)) {
     if (!kept.has(name)) await deleteAsync(`${DIR}${name}`, { idempotent: true });

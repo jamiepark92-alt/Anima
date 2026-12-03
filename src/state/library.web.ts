@@ -7,7 +7,12 @@ const DB = 'anima';
 const STORE = 'artwork-images';
 const MANIFEST = 'anima-artwork-library';
 
-type Manifest = { artworks: { id: string; sample: string }[]; props: string[]; sets: string[] };
+type Manifest = {
+  artworks: { id: string; sample: string }[];
+  props: string[];
+  sets: string[];
+  splats?: { prop: string; splat: string }[];
+};
 
 // Object URL shown on the page → id of the blob behind it.
 const ids = new Map<string, string>();
@@ -61,9 +66,16 @@ export async function loadLibrary(): Promise<Library | null> {
     const uri = await urlFor(a.id);
     if (uri) artworks.push({ uri, sample: fromBase64(a.sample) });
   }
-  const props = (await Promise.all(saved.props.map(urlFor))).filter((u): u is string => !!u);
+  const propUrls = await Promise.all(saved.props.map(urlFor));
+  const props = propUrls.filter((u): u is string => !!u);
   const sets = (await Promise.all(saved.sets.map(urlFor))).filter((u): u is string => !!u);
-  return { artworks, props, sets };
+  const splats = [];
+  for (const s of saved.splats ?? []) {
+    const prop = propUrls[saved.props.indexOf(s.prop)];
+    const splat = prop ? await urlFor(s.splat) : null;
+    if (prop && splat) splats.push({ prop, splat });
+  }
+  return { artworks, props, sets, splats };
 }
 
 export async function saveLibrary(library: Library) {
@@ -74,6 +86,9 @@ export async function saveLibrary(library: Library) {
       .map((a) => ({ id: idOf(a.uri)!, sample: toBase64(a.sample) })),
     props: library.props.map(idOf).filter((id): id is string => !!id),
     sets: library.sets.map(idOf).filter((id): id is string => !!id),
+    splats: library.splats
+      .filter((s) => idOf(s.prop) && idOf(s.splat))
+      .map((s) => ({ prop: idOf(s.prop)!, splat: idOf(s.splat)! })),
   };
   try {
     localStorage.setItem(MANIFEST, JSON.stringify(manifest));
@@ -86,6 +101,7 @@ export async function saveLibrary(library: Library) {
     ...manifest.artworks.map((a) => a.id),
     ...manifest.props,
     ...manifest.sets,
+    ...(manifest.splats ?? []).map((s) => s.splat),
   ]);
   const stored = await run<IDBValidKey[]>('readonly', (store) => store.getAllKeys());
   for (const key of stored) {
